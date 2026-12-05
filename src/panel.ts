@@ -68,7 +68,7 @@ export async function runPanel(
       models.map(async (m, i) => {
         const add = adds?.[i];
         const agentPrompt = add ? `${prompt}\n\n${add}` : prompt;
-        const result = await runAgent(m.id, agentPrompt, {
+        const result = await runAgent(m, agentPrompt, {
           cwd: options.cwd,
           debugLog: options.debugLog,
           activitySink: options.activitySink,
@@ -76,7 +76,6 @@ export async function runPanel(
           reviewerTools: options.reviewerTools,
           signal: controller.signal,
           roleKey: panelRoleKey(i),
-          thinkingLevel: m.level,
           sessionManager: managers?.[i],
         });
 
@@ -91,10 +90,9 @@ export async function runPanel(
     // On any failure, dispose the sessions that DID succeed so nothing leaks. Failed/aborted
     // reviewers dispose themselves in runAgent.
     if (firstFailure) {
-      for (const r of results) {
-        if (r.isErr()) continue;
-        r.value.session.dispose();
-      }
+      await Promise.all(
+        results.filter((r) => r.isOk()).map((r) => r.value.reviewer.dispose()),
+      );
       return err(firstFailure);
     }
 

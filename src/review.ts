@@ -2,13 +2,14 @@ import { err, ok, type Result } from "neverthrow";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { SessionManager, type AgentSession } from "@earendil-works/pi-coding-agent";
-import type { RejudgeConfig } from "./config.ts";
+import type { ModelSpec, RejudgeConfig } from "./config.ts";
 import { runPanel } from "./panel.ts";
 import { runJudge } from "./judge.ts";
 import { runJudgeStage } from "./judge-stage.ts";
 import {
   createInnerAgentSession,
   runAgent,
+  wrapPiSession,
   type AgentFailure,
   type AgentResult,
 } from "./runner.ts";
@@ -162,13 +163,12 @@ async function freshRun(
   sink?.({ kind: "stage_end", t: panelEnd, stage: "panel", durationMs: panelEnd - runStart });
 
   try {
-    const judge = await runJudgeStage(panel.value, sink, debugLog, (askPanel) =>
-      runJudge(config.judge.id, panel.value, askPanel, {
+    const judge = await runJudgeStage(panel.value, sink, (askPanel) =>
+      runJudge(config.judge, panel.value, askPanel, {
         cwd,
         signal: options.signal,
         activitySink: options.activitySink,
         debugLog,
-        thinkingLevel: config.judge.level,
         sessionManager: judgeManager,
       }),
     );
@@ -204,7 +204,7 @@ async function freshRun(
   } finally {
     // The reviewer sessions stay alive through the judge step (ask_panel) and are disposed here.
     // Disposal is memory-only — the persisted JSONL on disk survives for a later resume.
-    for (const r of panel.value) r.session.dispose();
+    await Promise.all(panel.value.map((reviewer) => reviewer.reviewer.dispose()));
   }
 }
 
@@ -250,7 +250,7 @@ async function resumeRun(
         role: "reviewer",
         fullTools: manifest.fullTools,
         reviewerTools: options.reviewerTools,
-        thinkingLevel: ref.level,
+        level: ref.level,
         sessionManager: SessionManager.open(ref.file),
       });
       // SessionManager.open on an empty/corrupt file silently starts a fresh, contextless session.
@@ -262,22 +262,26 @@ async function resumeRun(
         roleKey: ref.roleKey,
         modelId: ref.modelId,
         text: session.getLastAssistantText() ?? "",
-        session,
+        reviewer: wrapPiSession(
+          session,
+          { modelId: ref.modelId, roleKey: ref.roleKey, level: ref.level },
+          { activitySink: options.activitySink, debugLog },
+        ),
       });
     }
   } catch (e) {
-    for (const reviewer of panel) reviewer.session.dispose();
+    await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
     return err(resumeFailure(runId, `could not reopen reviewer sessions: ${message(e)}`));
   }
 
   try {
-    const judge = await runJudgeStage<string, ReviewFailure>(panel, sink, debugLog, async (askPanel) => {
+    const judge = await runJudgeStage<string, ReviewFailure>(panel, sink, async (askPanel) => {
       let judgeSession: AgentSession;
       try {
         judgeSession = await createInnerAgentSession(manifest.judge.modelId, {
           cwd,
           role: "judge",
-          thinkingLevel: manifest.judge.level,
+          level: manifest.judge.level,
           askPanel,
           sessionManager: SessionManager.open(manifest.judge.file),
         });
@@ -290,21 +294,21 @@ async function resumeRun(
       }
 
       // runAgent prompts the restored judge session and emits its normal lifecycle events.
-      const result = await runAgent(manifest.judge.modelId, prompt, {
+      const judgeSpec: ModelSpec = { id: manifest.judge.modelId, level: manifest.judge.level };
+      const result = await runAgent(judgeSpec, prompt, {
         cwd,
         signal: options.signal,
         activitySink: options.activitySink,
         debugLog,
         role: "judge",
         roleKey: manifest.judge.roleKey,
-        thinkingLevel: manifest.judge.level,
         existingSession: judgeSession,
       });
       if (result.isErr()) {
         return err(toReviewFailure("judge", result.error));
       }
 
-      result.value.session.dispose();
+      await result.value.reviewer.dispose();
       return ok(result.value.text);
     });
     if (judge.isErr()) {
@@ -315,6 +319,6 @@ async function resumeRun(
     writeManifest({ ...manifest, lastRequestAt: new Date().toISOString() });
     return ok({ answer: judge.value, runId });
   } finally {
-    for (const reviewer of panel) reviewer.session.dispose();
+    await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
   }
 }

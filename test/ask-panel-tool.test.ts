@@ -4,10 +4,17 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ASK_PANEL_TOOL_NAME, makeAskPanelTool } from "../src/ask-panel-tool.ts";
-import { READONLY_TOOLS, resolveModel, type AgentResult } from "../src/runner.ts";
+import {
+  createInnerAgentSession,
+  READONLY_TOOLS,
+  resolveModel,
+  runAgent,
+  wrapPiSession,
+  type AgentResult,
+} from "../src/runner.ts";
 import { gitDiffTool, GIT_DIFF_TOOL_NAME } from "../src/git-diff-tool.ts";
-import { runPanel } from "../src/panel.ts";
-import type { ProgressEvent } from "../src/events.ts";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { ActivitySink, ProgressEvent } from "../src/events.ts";
 import { integrationTest } from "./integration.ts";
 
 // Flash model for smoke runs; content is irrelevant.
@@ -26,7 +33,7 @@ function resultText(result: { content: { type: string }[] }): string {
 function fakePanelSession(
   promptBody: (ctx: { question: string; messages: Record<string, unknown>[]; emit: (event: unknown) => void }) => Promise<void> | void,
   options: { text?: string | ((question: string) => string); onAbort?: () => void } = {},
-): AgentResult["session"] {
+): AgentSession {
   const messages: Record<string, unknown>[] = [{ role: "assistant", stopReason: "stop" }];
   // The real session takes many listeners ("Multiple listeners can be added" — AgentSession
   // .subscribe), so a single-slot double would let one subscriber silently evict another.
@@ -59,7 +66,18 @@ function fakePanelSession(
     abort() {
       options.onAbort?.();
     },
-  } as unknown as AgentResult["session"];
+  } as unknown as AgentSession;
+}
+
+/** Build one live panel entry around a fake Pi session, the way the runner wraps a real one. */
+function agent(
+  roleKey: AgentResult["roleKey"],
+  modelId: string,
+  text: string,
+  session: AgentSession,
+  activitySink?: ActivitySink,
+): AgentResult {
+  return { roleKey, modelId, text, reviewer: wrapPiSession(session, { modelId, roleKey, level: "high" }, { activitySink }) };
 }
 
 // Deterministic (no session touched, no model): an unknown role key short-circuits before any
@@ -68,8 +86,8 @@ function fakePanelSession(
 // the runner/Pi/models (the not-found branch never reads the session).
 test("ask_panel returns an error listing valid roles for an unknown role", async () => {
   const panel: AgentResult[] = [
-    { roleKey: "panel-1", modelId: "provider/alpha", text: "a", session: {} as AgentResult["session"] },
-    { roleKey: "panel-2", modelId: "provider/beta", text: "b", session: {} as AgentResult["session"] },
+    agent("panel-1", "provider/alpha", "a", {} as AgentSession),
+    agent("panel-2", "provider/beta", "b", {} as AgentSession),
   ];
   const tool = makeAskPanelTool(panel);
 
@@ -95,8 +113,8 @@ test("ask_panel targets a stable panel role when model ids are duplicated", asyn
     messages.push({ role: "assistant", stopReason: "stop" });
   });
   const panel = [
-    { roleKey: "panel-1", modelId: "provider/shared", text: "a", session: makeSession(0) },
-    { roleKey: "panel-2", modelId: "provider/shared", text: "b", session: makeSession(1) },
+    agent("panel-1", "provider/shared", "a", makeSession(0)),
+    agent("panel-2", "provider/shared", "b", makeSession(1)),
   ] as AgentResult[];
   const tool = makeAskPanelTool(panel);
 
@@ -146,8 +164,8 @@ test("ask_panel serializes repeated reviewer queries while distinct reviewers ru
   }, { text: (question) => `${question} answer` });
 
   const tool = makeAskPanelTool([
-    { roleKey: "panel-1", modelId: "provider/alpha", text: "a", session: panelOne },
-    { roleKey: "panel-2", modelId: "provider/beta", text: "b", session: panelTwo },
+    agent("panel-1", "provider/alpha", "a", panelOne),
+    agent("panel-2", "provider/beta", "b", panelTwo),
   ]);
 
   const execution = tool.execute(
@@ -184,9 +202,7 @@ test("ask_panel emits panel progress while re-querying a live session", async ()
   });
 
   const events: ProgressEvent[] = [];
-  const tool = makeAskPanelTool([{ roleKey: "panel-1", modelId: "provider/alpha", text: "a", session }], (event) => {
-    events.push(event);
-  });
+  const tool = makeAskPanelTool([agent("panel-1", "provider/alpha", "a", session, event => events.push(event))]);
 
   const result = await tool.execute(
     "call-1",
@@ -214,9 +230,7 @@ test("ask_panel does not start a re-query when the signal is already aborted", a
     prompted = true;
   });
   const events: ProgressEvent[] = [];
-  const tool = makeAskPanelTool([{ roleKey: "panel-1", modelId: "provider/alpha", text: "a", session }], (event) => {
-    events.push(event);
-  });
+  const tool = makeAskPanelTool([agent("panel-1", "provider/alpha", "a", session, event => events.push(event))]);
   const controller = new AbortController();
   controller.abort();
 
@@ -245,9 +259,7 @@ test("ask_panel marks an in-flight re-query as cancelled", async () => {
     { onAbort: () => { abortCalled = true; } },
   );
   const events: ProgressEvent[] = [];
-  const tool = makeAskPanelTool([{ roleKey: "panel-1", modelId: "provider/alpha", text: "a", session }], (event) => {
-    events.push(event);
-  });
+  const tool = makeAskPanelTool([agent("panel-1", "provider/alpha", "a", session, event => events.push(event))]);
 
   const result = await tool.execute(
     "call-1",
@@ -272,9 +284,7 @@ test("ask_panel marks a thrown re-query as an error", async () => {
     throw new Error("boom");
   });
   const events: ProgressEvent[] = [];
-  const tool = makeAskPanelTool([{ roleKey: "panel-1", modelId: "provider/alpha", text: "a", session }], (event) => {
-    events.push(event);
-  });
+  const tool = makeAskPanelTool([agent("panel-1", "provider/alpha", "a", session, event => events.push(event))]);
 
   const result = await tool.execute(
     "call-1",
@@ -294,9 +304,7 @@ test("ask_panel marks a non-clean re-query stop reason as an error", async () =>
     messages.push({ role: "assistant", stopReason: "length", errorMessage: "too long" });
   });
   const events: ProgressEvent[] = [];
-  const tool = makeAskPanelTool([{ roleKey: "panel-1", modelId: "provider/alpha", text: "a", session }], (event) => {
-    events.push(event);
-  });
+  const tool = makeAskPanelTool([agent("panel-1", "provider/alpha", "a", session, event => events.push(event))]);
 
   const result = await tool.execute(
     "call-1",
@@ -336,12 +344,19 @@ test("a session with ask_panel in customTools + allow-list activates it", async 
 // Real run, no mocks: one ask_panel call can queue multiple prompts for the same live reviewer
 // session. Each prompt produces a clean new assistant turn and both answers reach the judge.
 integrationTest("ask_panel serializes repeated follow-ups to one live panel session", async () => {
-  const panelResult = await runPanel([{ id: STUB, level: "minimal" }], "Reply with exactly the word: PONG. Nothing else.");
-  expect(panelResult.isOk()).toBe(true);
-  if (!panelResult.isOk()) return;
+  const session = await createInnerAgentSession(STUB, { level: "minimal" });
+  const firstTurn = await runAgent(
+    { id: STUB, level: "minimal" },
+    "Reply with exactly the word: PONG. Nothing else.",
+    { role: "reviewer", roleKey: "panel-1", existingSession: session },
+  );
+  expect(firstTurn.isOk()).toBe(true);
+  if (!firstTurn.isOk()) {
+    session.dispose();
+    return;
+  }
 
-  const panel = panelResult.value;
-  const session = panel[0].session;
+  const panel = [firstTurn.value];
   const tool = makeAskPanelTool(panel);
 
   const messagesBefore = session.state.messages.length;
@@ -370,6 +385,6 @@ integrationTest("ask_panel serializes repeated follow-ups to one live panel sess
     expect(assistantsAfter).toHaveLength(assistantsBefore + 2);
     expect(assistantsAfter.slice(-2).map((message) => message.stopReason)).toEqual(["stop", "stop"]);
   } finally {
-    for (const r of panel) r.session.dispose();
+    await firstTurn.value.reviewer.dispose();
   }
 }, 120_000);

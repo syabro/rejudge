@@ -1,8 +1,6 @@
 import { Type } from "typebox";
-import { defineTool, type AgentSession } from "@earendil-works/pi-coding-agent";
-import type { DebugLog } from "./debug-log.ts";
-import type { ActivitySink } from "./events.ts";
-import { rerunAgent, type AgentResult } from "./runner.ts";
+import { defineTool } from "@earendil-works/pi-coding-agent";
+import type { AgentResult } from "./live-reviewer.ts";
 
 /**
  * The custom `ask_panel` tool lets the judge re-query the live sessions of one or more reviewers
@@ -26,18 +24,7 @@ import { rerunAgent, type AgentResult } from "./runner.ts";
 
 export const ASK_PANEL_TOOL_NAME = "ask_panel";
 
-/** The session's most recent assistant message, or undefined if it has none yet. */
-function lastAssistant(session: AgentSession) {
-  return [...session.state.messages]
-    .reverse()
-    .find((m): m is Extract<typeof m, { role: "assistant" }> => m.role === "assistant");
-}
-
-export function makeAskPanelTool(
-  panel: AgentResult[],
-  activitySink?: ActivitySink,
-  debugLog?: DebugLog,
-) {
+export function makeAskPanelTool(panel: AgentResult[]) {
   const roles = panel.map((reviewer) => reviewer.roleKey);
 
   /**
@@ -55,11 +42,10 @@ export function makeAskPanelTool(
     }
 
     const subject = `${target.roleKey} (${target.modelId})`;
-    const session: AgentSession = target.session;
 
-    // A session that already ended in an abort is terminal — don't re-prompt it. This is a
+    // A conversation that already ended in an abort is terminal — don't re-prompt it. This is a
     // pre-flight refusal, not a re-query run, so it intentionally emits no lifecycle events.
-    if (lastAssistant(session)?.stopReason === "aborted") {
+    if (target.reviewer.aborted) {
       return label(`"${subject}" was cancelled and can't be re-queried.`);
     }
 
@@ -67,11 +53,11 @@ export function makeAskPanelTool(
       return label(`"${subject}" was cancelled and can't be re-queried.`);
     }
 
-    const result = await rerunAgent(target, question, { signal, activitySink, debugLog });
+    const result = await target.reviewer.prompt(question, signal);
     if (result.isErr()) {
       return label(`Re-querying "${subject}" failed: ${result.error.error}`);
     }
-    return label(result.value.text);
+    return label(result.value);
   }
 
   const parameters = Type.Object({

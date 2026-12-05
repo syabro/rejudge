@@ -1,6 +1,6 @@
-import { type Result } from "neverthrow";
+import { err, ok, type Result } from "neverthrow";
 import { type SessionManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { ThinkingLevel } from "@earendil-works/pi-ai";
+import type { ModelSpec } from "./config.ts";
 import type { DebugLog } from "./debug-log.ts";
 import {
   runAgent,
@@ -18,7 +18,6 @@ export type ReviewerOutput = Pick<AgentResult, "roleKey" | "modelId" | "text">;
 
 export interface RunJudgeOptions {
   cwd?: string;
-  thinkingLevel?: ThinkingLevel;
   signal?: AbortSignal;
   debugLog?: DebugLog;
   activitySink?: ActivitySink;
@@ -76,23 +75,23 @@ export function buildJudgePrompt(panel: ReviewerOutput[]): string {
  * owns and disposes its session.
  */
 export async function runJudge(
-  judgeModelId: string,
+  judgeModel: ModelSpec,
   panel: ReviewerOutput[],
   askPanel: ToolDefinition,
   options: RunJudgeOptions = {},
 ): Promise<Result<string, AgentFailure>> {
   // The judge reaches the task, files, and checks through ask_panel; it has no direct host tools.
   const judgePrompt = buildJudgePrompt(panel);
-  const result = await runAgent(judgeModelId, judgePrompt, {
+  const result = await runAgent(judgeModel, judgePrompt, {
     ...options,
     role: "judge",
     roleKey: JUDGE_ROLE_KEY,
     askPanel,
   });
 
-  return result.map((judge) => {
-    const text = judge.text;
-    judge.session.dispose();
-    return text;
-  });
+  if (result.isErr()) return err(result.error);
+
+  const text = result.value.text;
+  await result.value.reviewer.dispose();
+  return ok(text);
 }

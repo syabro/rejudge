@@ -24,9 +24,9 @@ integrationTest("runPanel fans the same prompt out to three agents and collects 
         expect(r.text.trim().length).toBeGreaterThan(0);
       }
       // Three independent sessions, not one reused.
-      expect(new Set(outputs.map((r) => r.session)).size).toBe(3);
+      expect(new Set(outputs.map((r) => r.reviewer)).size).toBe(3);
     } finally {
-      for (const r of outputs) r.session.dispose();
+      for (const r of outputs) await r.reviewer.dispose();
     }
   }
 }, 120_000);

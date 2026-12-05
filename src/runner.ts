@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Model, ThinkingLevel } from "@earendil-works/pi-ai";
 import { err, ok, type Result } from "neverthrow";
+import type { ModelSpec } from "./config.ts";
 import type { DebugLog } from "./debug-log.ts";
 import {
   JUDGE_ROLE_KEY,
@@ -23,8 +24,11 @@ import {
   type RunStatus,
 } from "./events.ts";
 import { gitDiffTool, GIT_DIFF_TOOL_NAME } from "./git-diff-tool.ts";
+import type { AgentFailure, AgentResult, LiveReviewer } from "./live-reviewer.ts";
 import { DANGEROUS_REVIEWER_TOOLS } from "./review-mode.ts";
 import { attachSessionLogs, bridgeSessionAbort } from "./session-instrumentation.ts";
+
+export type { AgentFailure, AgentResult, LiveReviewer } from "./live-reviewer.ts";
 
 /**
  * The read-only subset (the SDK's read-only tools): read plus the dedicated
@@ -34,6 +38,9 @@ import { attachSessionLogs, bridgeSessionAbort } from "./session-instrumentation
  * default; only read and search.
  */
 export const READONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
+
+/** Level for a session built without a spec, e.g. a direct SDK caller or a reopening resume. */
+const DEFAULT_LEVEL: ThinkingLevel = "xhigh";
 
 /**
  * The full local built-in tool set. It extends the read-only tools with the shared dangerous-tool
@@ -117,22 +124,10 @@ const EMPTY_BEFORE_WORK_RETRY_PROMPT =
 /** How many times an empty turn is nudged before the agent is called failed. */
 const EMPTY_OUTPUT_RETRIES = 3;
 
-export interface AgentResult {
-  /** Stable internal address for this agent slot. */
-  roleKey: RoleKey;
-  /** The "provider/model" id this agent ran on. */
-  modelId: string;
-  /** The agent's finished answer text. */
-  text: string;
-  /** Live session, left open for a later prompt; the caller disposes it. */
-  session: AgentSession;
-}
-
 interface CommonAgentOptions {
   /** Working directory the agent's tools operate in. Default: process.cwd(). */
   cwd?: string;
-  /** Reasoning level for this agent. Default: "xhigh". */
-  thinkingLevel?: ThinkingLevel;
+
   /**
    * Cancellation signal. `runReview` forwards it unchanged to every reviewer and the
    * judge; aborting it stops all in-flight agents (and short-circuits ones not yet
@@ -188,6 +183,9 @@ interface JudgeAgentOptions {
 
 export type RunAgentOptions = CommonAgentOptions & (ReviewerAgentOptions | JudgeAgentOptions);
 
+/** Options of one executed turn: the spec's reasoning level is always resolved by then. */
+type AgentTurnOptions = RunAgentOptions & { level: ThinkingLevel };
+
 /**
  * Resolve a `"provider/model"` id (e.g. `opencode-go/glm-5.3-flash`) into a pi model.
  * Throws a clear error on a malformed id or an unknown model.
@@ -204,18 +202,19 @@ export async function resolveModel(modelId: string, modelRuntime: ModelRuntime):
   return model;
 }
 
-/**
- * A failure from a single inner agent: which model broke and why. Carried in the `Err`
- * arm of {@link runAgent}'s result so a caller reports the failing model as
- * structured data instead of parsing a message.
- */
-export interface AgentFailure {
-  /** The "provider/model" id that failed. */
-  model: string;
-  /** Human-readable failure reason. */
-  error: string;
-  /** True only when this failure was caused by the abort signal. */
-  aborted: boolean;
+/** What one inner session needs at construction, independent of how the agent is prompted. */
+export interface InnerSessionOptions {
+  cwd?: string;
+  /** Reasoning level for the session. Default {@link DEFAULT_LEVEL} for a direct caller. */
+  level?: ThinkingLevel;
+  role?: "reviewer" | "judge";
+  /** Reviewer only: add edit/write/bash to the read-only set. */
+  fullTools?: boolean;
+  /** Reviewer only: exact pre-resolved tools. */
+  reviewerTools?: readonly string[];
+  /** Judge only: its single tool. */
+  askPanel?: ToolDefinition;
+  sessionManager?: SessionManager;
 }
 
 /**
@@ -232,7 +231,7 @@ export interface AgentFailure {
  */
 export async function createInnerAgentSession(
   modelId: string,
-  options: RunAgentOptions = {},
+  options: InnerSessionOptions = {},
 ): Promise<AgentSession> {
   const cwd = options.cwd ?? process.cwd();
 
@@ -264,9 +263,9 @@ export async function createInnerAgentSession(
     customTools,
     resourceLoader,
     settingsManager,
-    // Reasoning level comes from the caller (runReview threads it per role); default "xhigh" for
-    // direct callers. Pi clamps it to what each model supports.
-    thinkingLevel: options.thinkingLevel ?? "xhigh",
+    // Reasoning level comes from the caller (runReview threads it per role), defaulting for a
+    // direct caller. Pi clamps it to what each model supports.
+    thinkingLevel: options.level ?? DEFAULT_LEVEL,
     // In-memory by default so an inner agent never floods the host's /resume list; a disk-backed
     // manager (SYN-029) persists the run for later follow-up, in our own temp dir.
     sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
@@ -279,11 +278,26 @@ interface AgentExecutionPolicy {
   disposeOnFailure: boolean;
 }
 
+/** Carry one turn's options into a session, which discriminates the two roles. */
+function toSessionOptions(options: AgentTurnOptions): InnerSessionOptions {
+  const common = { cwd: options.cwd, level: options.level, sessionManager: options.sessionManager };
+
+  if (options.role === "judge") {
+    return { ...common, role: "judge", askPanel: options.askPanel };
+  }
+  return {
+    ...common,
+    role: "reviewer",
+    fullTools: options.fullTools,
+    reviewerTools: options.reviewerTools,
+  };
+}
+
 /** Execute one agent prompt with shared logging, abort, progress, and cleanup handling. */
 async function executeAgent(
   modelId: string,
   prompt: string,
-  options: RunAgentOptions,
+  options: AgentTurnOptions,
   policy: AgentExecutionPolicy,
 ): Promise<Result<AgentResult, AgentFailure>> {
   const fail = (error: string, aborted = false): Result<AgentResult, AgentFailure> =>
@@ -308,7 +322,7 @@ async function executeAgent(
     try {
       options.signal?.throwIfAborted(); // already cancelled → don't even spin up a session
       // Resume (SYN-029) supplies a session opened from disk; otherwise build a fresh one.
-      session = options.existingSession ?? (await createInnerAgentSession(modelId, options));
+      session = options.existingSession ?? (await createInnerAgentSession(modelId, toSessionOptions(options)));
     } catch (e) {
       // resolveModel / createAgentSession / a pre-start abort. A freshly built session didn't
       // survive to assignment, but a caller-supplied existingSession (resume) is ours now —
@@ -401,7 +415,7 @@ async function executeAgent(
 
       let outcome: Result<AgentResult, AgentFailure>;
       if (firstTurn.kind === "success") {
-        outcome = ok({ roleKey, modelId, text: firstTurn.text, session });
+        outcome = ok(agentResult(session, options, { modelId, roleKey, text: firstTurn.text }));
       } else if (firstTurn.kind === "failure") {
         outcome = fail(firstTurn.error, firstTurn.aborted);
       } else if (!policy.retryEmpty) {
@@ -419,7 +433,7 @@ async function executeAgent(
         }
 
         if (retryTurn.kind === "success") {
-          outcome = ok({ roleKey, modelId, text: retryTurn.text, session });
+          outcome = ok(agentResult(session, options, { modelId, roleKey, text: retryTurn.text }));
         } else if (retryTurn.kind === "empty") {
           outcome = fail(
             `no answer after ${EMPTY_OUTPUT_RETRIES} retries — the model kept returning empty text`,
@@ -473,27 +487,78 @@ async function executeAgent(
 }
 
 /**
- * Run a reviewer or judge end-to-end. Returns a structured failure instead of throwing and
- * retains the session only on success so the caller can continue or dispose it.
+ * Run a reviewer or judge end-to-end. Returns a structured failure instead of throwing and keeps
+ * the live conversation open only on success, so the caller can follow up or dispose it.
  */
 export function runAgent(
-  modelId: string,
+  spec: ModelSpec,
   prompt: string,
-  options: RunAgentOptions = {},
+  options: RunAgentOptions,
 ): Promise<Result<AgentResult, AgentFailure>> {
-  return executeAgent(modelId, prompt, options, { retryEmpty: true, disposeOnFailure: true });
+  // The spec is the single source of the reasoning level.
+  return executeAgent(spec.id, prompt, { ...options, level: spec.level }, { retryEmpty: true, disposeOnFailure: true });
 }
 
-/** Prompt a live reviewer session again without taking ownership of it. */
-export function rerunAgent(
-  agent: AgentResult,
-  prompt: string,
-  options: Pick<CommonAgentOptions, "signal" | "debugLog" | "activitySink"> = {},
-): Promise<Result<AgentResult, AgentFailure>> {
-  return executeAgent(agent.modelId, prompt, {
-    ...options,
-    role: "reviewer",
-    roleKey: agent.roleKey,
-    existingSession: agent.session,
-  }, { retryEmpty: false, disposeOnFailure: false });
+/**
+ * Wrap a live Pi session as a {@link LiveReviewer}. Each prompt re-enters {@link executeAgent}
+ * on the same session, keeping its earlier context and emitting progress events.
+ */
+export function wrapPiSession(
+  session: AgentSession,
+  identity: { modelId: string; roleKey: RoleKey; level: ThinkingLevel },
+  extras: Pick<CommonAgentOptions, "activitySink" | "debugLog"> = {},
+): LiveReviewer {
+  let cancelled = false;
+
+  return {
+    get aborted() {
+      return cancelled || lastAssistant(session)?.stopReason === "aborted";
+    },
+    async prompt(prompt, signal) {
+      const turnOptions: AgentTurnOptions = {
+        ...extras,
+        level: identity.level,
+        role: "reviewer",
+        roleKey: identity.roleKey,
+        existingSession: session,
+        signal,
+      };
+      const result = await executeAgent(identity.modelId, prompt, turnOptions, {
+        retryEmpty: false,
+        disposeOnFailure: false,
+      });
+      if (result.isErr()) {
+        if (result.error.aborted) {
+          cancelled = true;
+        }
+        return err(result.error);
+      }
+      return ok(result.value.text);
+    },
+    async dispose() {
+      session.dispose();
+    },
+  };
+}
+
+/** Build one panel result around a session that just finished its first turn. */
+function agentResult(
+  session: AgentSession,
+  options: AgentTurnOptions,
+  identity: { modelId: string; roleKey: RoleKey; text: string },
+): AgentResult {
+  const reviewer = wrapPiSession(
+    session,
+    { modelId: identity.modelId, roleKey: identity.roleKey, level: options.level },
+    { activitySink: options.activitySink, debugLog: options.debugLog },
+  );
+
+  return { ...identity, reviewer };
+}
+
+/** The session's most recent assistant message, or undefined if it has none yet. */
+function lastAssistant(session: AgentSession) {
+  return [...session.state.messages]
+    .reverse()
+    .find((m): m is Extract<typeof m, { role: "assistant" }> => m.role === "assistant");
 }

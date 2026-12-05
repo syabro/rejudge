@@ -11,7 +11,7 @@ function fakePanel() {
       roleKey: "panel-1",
       modelId: "provider/model",
       text: "review",
-      session: { dispose } as unknown as AgentResult["session"],
+      reviewer: { aborted: false, prompt: vi.fn(), dispose: async () => { dispose(); } },
     },
   ];
 
@@ -25,7 +25,6 @@ test("runJudgeStage supplies ask_panel and emits one successful stage event", as
   const result = await runJudgeStage(
     panel,
     (event) => events.push(event),
-    undefined,
     async (askPanel) => {
       expect(askPanel.name).toBe("ask_panel");
       return ok("answer");
@@ -53,7 +52,6 @@ test("runJudgeStage returns caller errors without emitting completion events", a
   const result = await runJudgeStage(
     panel,
     (event) => events.push(event),
-    undefined,
     async () => err(failure),
   );
 

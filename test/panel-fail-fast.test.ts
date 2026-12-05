@@ -20,7 +20,7 @@ function fakeResult(modelId: string): AgentResult {
     roleKey: "panel-1",
     modelId,
     text: "late success",
-    session: { dispose: vi.fn() } as unknown as AgentResult["session"],
+    reviewer: { aborted: false, prompt: vi.fn(), dispose: vi.fn() },
   };
 }
 
@@ -36,7 +36,8 @@ test("runPanel aborts in-flight siblings when the first agent fails", async () =
   let slowObservedAbort = false;
   let slowCleanupDone = false;
 
-  mockedRunAgent.mockImplementation(async (modelId, _prompt, options): Promise<Result<AgentResult, AgentFailure>> => {
+  mockedRunAgent.mockImplementation(async (spec, _prompt, options): Promise<Result<AgentResult, AgentFailure>> => {
+    const modelId = spec.id;
     if (modelId === SLOW.id) {
       markSlowStarted();
       const signal = options?.signal;

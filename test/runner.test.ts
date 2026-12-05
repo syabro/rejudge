@@ -23,6 +23,7 @@ import { integrationTest } from "./integration.ts";
 
 // Flash model for smoke runs; content is irrelevant.
 const STUB = "opencode-go/glm-5.3-flash";
+const spec = (id: string) => ({ id, level: "xhigh" as const });
 
 interface FakePromptTurn {
   stopReason: string;
@@ -235,7 +236,7 @@ test("resolveModel rejects malformed and unknown model ids", async () => {
 test("runAgent emits one lifecycle pair when session creation fails", async () => {
   const events: ProgressEvent[] = [];
 
-  const result = await runAgent("invalid-model-id", "original prompt", {
+  const result = await runAgent(spec("invalid-model-id"), "original prompt", {
     activitySink: (event) => events.push(event),
   });
 
@@ -264,7 +265,7 @@ test("runAgent flushes open activity before model_end", async () => {
   ]);
   const events: ProgressEvent[] = [];
 
-  const result = await runAgent("provider/model", "original prompt", {
+  const result = await runAgent(spec("provider/model"), "original prompt", {
     existingSession: session,
     activitySink: (event) => events.push(event),
   });
@@ -283,7 +284,7 @@ test("runAgent flushes open activity before model_end", async () => {
   expect(modelEnd).toBeGreaterThan(activityEnd);
 
   if (result.isOk()) {
-    result.value.session.dispose();
+    await result.value.reviewer.dispose();
   }
 });
 
@@ -293,7 +294,7 @@ test("runAgent retries one clean empty response in the same session", async () =
     { stopReason: "stop", text: "visible answer" },
   ]);
 
-  const result = await runAgent("provider/model", "original prompt", { existingSession: session });
+  const result = await runAgent(spec("provider/model"), "original prompt", { existingSession: session });
 
   expect(result.isOk()).toBe(true);
   expect(session.prompts).toHaveLength(2);
@@ -302,8 +303,8 @@ test("runAgent retries one clean empty response in the same session", async () =
   expect(session.disposeCount).toBe(0);
   if (result.isOk()) {
     expect(result.value.text).toBe("visible answer");
-    expect(result.value.session).toBe(session);
-    result.value.session.dispose();
+    await result.value.reviewer.dispose();
+    expect(session.disposed).toBe(true);
   }
 });
 
@@ -314,14 +315,14 @@ test("the empty-turn retry matches how far the agent actually got", async () => 
     { stopReason: "stop", text: "" },
     { stopReason: "stop", text: "visible answer" },
   ]);
-  const stalledResult = await runAgent("provider/model", "original prompt", {
+  const stalledResult = await runAgent(spec("provider/model"), "original prompt", {
     existingSession: stalled,
   });
 
   expect(stalledResult.isOk()).toBe(true);
   expect(stalled.prompts[1]).toContain("Start the work now");
   if (stalledResult.isOk()) {
-    stalledResult.value.session.dispose();
+    await stalledResult.value.reviewer.dispose();
   }
 
   // Read something and then went quiet: it has an answer, it just never printed one.
@@ -340,7 +341,7 @@ test("the empty-turn retry matches how far the agent actually got", async () => 
     },
     { stopReason: "stop", text: "visible answer" },
   ]);
-  const workedResult = await runAgent("provider/model", "original prompt", {
+  const workedResult = await runAgent(spec("provider/model"), "original prompt", {
     existingSession: worked,
   });
 
@@ -348,7 +349,7 @@ test("the empty-turn retry matches how far the agent actually got", async () => 
   expect(worked.prompts[1]).toContain("had no visible final answer");
   expect(worked.prompts[1]).not.toContain("Start the work now");
   if (workedResult.isOk()) {
-    workedResult.value.session.dispose();
+    await workedResult.value.reviewer.dispose();
   }
 });
 
@@ -362,7 +363,7 @@ test("runAgent fails explicitly when every retry is still empty", async () => {
     { stopReason: "stop", text: "  " },
   ]);
 
-  const result = await runAgent("provider/model", "original prompt", { existingSession: session });
+  const result = await runAgent(spec("provider/model"), "original prompt", { existingSession: session });
 
   expect(result.isErr()).toBe(true);
   expect(session.prompts).toHaveLength(4);
@@ -379,13 +380,13 @@ test("runAgent stops retrying as soon as a nudge lands", async () => {
     { stopReason: "stop", text: "visible answer" },
   ]);
 
-  const result = await runAgent("provider/model", "original prompt", { existingSession: session });
+  const result = await runAgent(spec("provider/model"), "original prompt", { existingSession: session });
 
   expect(result.isOk()).toBe(true);
   expect(session.prompts).toHaveLength(3);
   if (result.isOk()) {
     expect(result.value.text).toBe("visible answer");
-    result.value.session.dispose();
+    await result.value.reviewer.dispose();
   }
 });
 
@@ -395,7 +396,7 @@ test("runAgent reports a non-clean empty-output retry", async () => {
     { stopReason: "length", errorMessage: "too long" },
   ]);
 
-  const result = await runAgent("provider/model", "original prompt", { existingSession: session });
+  const result = await runAgent(spec("provider/model"), "original prompt", { existingSession: session });
 
   expect(result.isErr()).toBe(true);
   expect(session.prompts).toHaveLength(2);
@@ -410,7 +411,7 @@ test("runAgent reports a non-clean empty-output retry", async () => {
 test("runAgent does not retry an initially non-clean response", async () => {
   const session = fakeRunSession([{ stopReason: "length", errorMessage: "too long" }]);
 
-  const result = await runAgent("provider/model", "original prompt", { existingSession: session });
+  const result = await runAgent(spec("provider/model"), "original prompt", { existingSession: session });
 
   expect(result.isErr()).toBe(true);
   expect(session.prompts).toHaveLength(1);
@@ -431,7 +432,7 @@ test("runAgent marks an SDK-aborted prompt as cancelled", async () => {
     },
   ]);
 
-  const result = await runAgent("provider/model", "original prompt", {
+  const result = await runAgent(spec("provider/model"), "original prompt", {
     existingSession: session,
     signal: controller.signal,
   });
@@ -450,7 +451,7 @@ test("runAgent keeps a technical failure technical after a late abort", async ()
     },
   ]);
 
-  const result = await runAgent("provider/model", "original prompt", {
+  const result = await runAgent(spec("provider/model"), "original prompt", {
     existingSession: session,
     signal: controller.signal,
   });
@@ -467,49 +468,41 @@ test("runAgent keeps a technical failure technical after a late abort", async ()
 // bash are absent, so a review cannot change files or run shell
 // in its cwd. createAgentSession({tools}) is an allowlist, so the active set is
 // exactly READONLY_TOOLS, nothing more.
-integrationTest("runAgent defaults to read-only (read/grep/find/ls only)", async () => {
-  const result = await runAgent(STUB, "Reply with exactly the word: PONG. Nothing else.");
-  expect(result.isOk()).toBe(true);
-  if (result.isOk()) {
-    try {
-      const names = [...result.value.session.getActiveToolNames()];
-      expect(names).toEqual(expect.arrayContaining([...READONLY_TOOLS, GIT_DIFF_TOOL_NAME]));
-      expect(names).not.toContain("edit");
-      expect(names).not.toContain("write");
-      expect(names).not.toContain("bash");
-    } finally {
-      result.value.session.dispose();
-    }
+integrationTest("a reviewer session defaults to read-only (read/grep/find/ls only)", async () => {
+  const session = await createInnerAgentSession(STUB, { level: "minimal" });
+  try {
+    const names = [...session.getActiveToolNames()];
+    expect(names).toEqual(expect.arrayContaining([...READONLY_TOOLS, GIT_DIFF_TOOL_NAME]));
+    expect(names).not.toContain("edit");
+    expect(names).not.toContain("write");
+    expect(names).not.toContain("bash");
+  } finally {
+    session.dispose();
   }
 }, 60_000);
 
 // Real run, no mocks: opting in with fullTools gives the full local set (the
 // read-only tools plus edit/write/bash), so writing is an explicit choice.
-integrationTest("runAgent with fullTools gives the full local tool set", async () => {
-  const result = await runAgent(STUB, "Reply with exactly the word: PONG. Nothing else.", {
-    fullTools: true,
-  });
-  expect(result.isOk()).toBe(true);
-  if (result.isOk()) {
-    try {
-      const names = [...result.value.session.getActiveToolNames()];
-      expect(names).toEqual(expect.arrayContaining([...REVIEWER_TOOLS, GIT_DIFF_TOOL_NAME]));
-    } finally {
-      result.value.session.dispose();
-    }
+integrationTest("a reviewer session with fullTools gets the full local set", async () => {
+  const session = await createInnerAgentSession(STUB, { level: "minimal", fullTools: true });
+  try {
+    const names = [...session.getActiveToolNames()];
+    expect(names).toEqual(expect.arrayContaining([...REVIEWER_TOOLS, GIT_DIFF_TOOL_NAME]));
+  } finally {
+    session.dispose();
   }
 }, 60_000);
 
 // Real run, no mocks: one agent runs end-to-end on a real model and returns text.
 integrationTest("runAgent runs one model end-to-end and returns finished text", async () => {
-  const result = await runAgent(STUB, "Reply with exactly the word: PONG. Nothing else.");
+  const result = await runAgent(spec(STUB), "Reply with exactly the word: PONG. Nothing else.", {});
   expect(result.isOk()).toBe(true);
   if (result.isOk()) {
     try {
       expect(result.value.modelId).toBe(STUB);
       expect(result.value.text.trim().length).toBeGreaterThan(0);
     } finally {
-      result.value.session.dispose();
+      await result.value.reviewer.dispose();
     }
   }
 }, 60_000);

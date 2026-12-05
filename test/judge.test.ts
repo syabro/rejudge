@@ -43,7 +43,7 @@ integrationTest("runJudge fuses the analyses into one answer", async () => {
     { roleKey: "panel-3", modelId: "m3", text: "RESULT: It's Paris." },
   ];
 
-  const result = await runJudge(STUB, panel, makeAskPanelTool([]));
+  const result = await runJudge({ id: STUB, level: "xhigh" }, panel, makeAskPanelTool([]));
 
   expect(result.isOk()).toBe(true);
   if (result.isOk()) {
