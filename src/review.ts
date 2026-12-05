@@ -300,49 +300,19 @@ async function resumeRun(
 
   // Reopen reviewer sessions — live but unprompted — so ask_panel can re-query them. Restore the
   // same tool policy the run used; resume never widens it.
-  const panel: AgentResult[] = [];
-  try {
-    for (const [index, ref] of manifest.reviewers.entries()) {
-      const spec = reviewerSpecs[index];
-      if (spec.kind === "cli") {
-        const opened = await openSavedCliReviewer(spec, ref, manifest.fullTools, cwd, options, debugLog);
-        if (opened.isErr()) {
-          await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
-          const { error, aborted } = opened.error;
-          return err({ ...resumeFailure(runId, `could not reopen reviewer ${ref.modelId}: ${error}`), aborted });
-        }
+  // All at once, like a fresh panel: a CLI agent takes seconds to start and replay its session.
+  const reopened = await Promise.all(
+    manifest.reviewers.map((ref, index) =>
+      reopenReviewer(reviewerSpecs[index], ref, manifest.fullTools, cwd, options, debugLog),
+    ),
+  );
+  const panel = reopened.flatMap((result) => (result.isOk() ? [result.value] : []));
 
-        panel.push(opened.value);
-        continue;
-      }
-
-      const session = await createInnerAgentSession(ref.modelId, {
-        cwd,
-        role: "reviewer",
-        fullTools: manifest.fullTools,
-        reviewerTools: options.reviewerTools,
-        level: ref.level,
-        sessionManager: SessionManager.open(ref.file),
-      });
-      // SessionManager.open on an empty/corrupt file silently starts a fresh, contextless session.
-      if (session.state.messages.length === 0) {
-        session.dispose();
-        throw new Error(`reviewer "${ref.modelId}" session is empty`);
-      }
-      panel.push({
-        roleKey: ref.roleKey,
-        modelId: ref.modelId,
-        text: session.getLastAssistantText() ?? "",
-        reviewer: wrapPiSession(
-          session,
-          { modelId: ref.modelId, roleKey: ref.roleKey, level: ref.level },
-          { activitySink: options.activitySink, debugLog },
-        ),
-      });
-    }
-  } catch (e) {
+  const failed = reopened.find((result) => result.isErr());
+  if (failed?.isErr()) {
     await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
-    return err(resumeFailure(runId, `could not reopen reviewer sessions: ${message(e)}`));
+    const { error, aborted } = failed.error;
+    return err({ ...resumeFailure(runId, error), aborted });
   }
 
   try {
@@ -391,6 +361,53 @@ async function resumeRun(
     return ok({ answer: judge.value, runId });
   } finally {
     await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
+  }
+}
+
+/** Reopen one saved reviewer, live but unprompted. Never rejects, so the others can be closed. */
+async function reopenReviewer(
+  spec: ModelSpec,
+  ref: RunSessionRef,
+  fullTools: boolean,
+  cwd: string,
+  options: ReviewOptions,
+  debugLog: DebugLog | undefined,
+): Promise<Result<AgentResult, AgentFailure>> {
+  if (spec.kind === "cli") {
+    const opened = await openSavedCliReviewer(spec, ref, fullTools, cwd, options, debugLog);
+    return opened.mapErr((failure) => ({
+      ...failure,
+      error: `could not reopen reviewer ${ref.modelId}: ${failure.error}`,
+    }));
+  }
+
+  try {
+    const session = await createInnerAgentSession(ref.modelId, {
+      cwd,
+      role: "reviewer",
+      fullTools,
+      reviewerTools: options.reviewerTools,
+      level: ref.level,
+      sessionManager: SessionManager.open(ref.file),
+    });
+    // SessionManager.open on an empty/corrupt file silently starts a fresh, contextless session.
+    if (session.state.messages.length === 0) {
+      session.dispose();
+      throw new Error(`reviewer "${ref.modelId}" session is empty`);
+    }
+
+    return ok({
+      roleKey: ref.roleKey,
+      modelId: ref.modelId,
+      text: session.getLastAssistantText() ?? "",
+      reviewer: wrapPiSession(
+        session,
+        { modelId: ref.modelId, roleKey: ref.roleKey, level: ref.level },
+        { activitySink: options.activitySink, debugLog },
+      ),
+    });
+  } catch (e) {
+    return err({ model: ref.modelId, error: `could not reopen reviewer sessions: ${message(e)}`, aborted: false });
   }
 }
 
