@@ -36,8 +36,6 @@ interface PendingRequest {
   settle(value: unknown): void;
   fail(error: Error): void;
   timer: NodeJS.Timeout;
-  /** Start this request's deadline again from zero. */
-  arm(): NodeJS.Timeout;
 }
 
 export interface PeerHandlers {
@@ -77,21 +75,17 @@ export class JsonRpcPeer {
 
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
-      const arm = (): NodeJS.Timeout => {
-        const timer = setTimeout(() => {
-          this.#pending.delete(id);
-          reject(new RpcTimeoutError(method, timeoutMs));
-        }, timeoutMs);
-        timer.unref?.();
-        return timer;
-      };
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new RpcTimeoutError(method, timeoutMs));
+      }, timeoutMs);
+      timer.unref?.();
 
       this.#pending.set(id, {
         method,
         settle: resolve as (value: unknown) => void,
         fail: reject,
-        timer: arm(),
-        arm,
+        timer,
       });
       this.#send({ jsonrpc: "2.0", id, method, params });
     });
@@ -102,9 +96,9 @@ export class JsonRpcPeer {
    * progress, so a deadline bounds one step of work instead of the whole request.
    */
   restartDeadlines(): void {
+    // refresh() restarts the same timer in place; this runs once per streamed chunk.
     for (const pending of this.#pending.values()) {
-      clearTimeout(pending.timer);
-      pending.timer = pending.arm();
+      pending.timer.refresh();
     }
   }
 

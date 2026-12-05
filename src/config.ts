@@ -180,7 +180,8 @@ function parseDebugLog(value: unknown): boolean {
 
 /** Short tool names of the CLI reviewers in a panel, in panel order. */
 export function cliTools(reviewers: readonly ModelSpec[]): AcpTool[] {
-  return reviewers.flatMap((reviewer) => (reviewer.kind === "cli" ? [reviewer.tool] : []));
+  // One tool may back several reviewers on different models; the mode line names it once.
+  return [...new Set(reviewers.flatMap((reviewer) => (reviewer.kind === "cli" ? [reviewer.tool] : [])))];
 }
 
 /** True when every reviewer of this panel can be reopened later, so none of them is a CLI tool. */
@@ -229,8 +230,8 @@ function parseModelSpec(raw: string, field: string): ModelSpec {
     if (slash < 0) return { kind: "cli", id, tool, level: level as ThinkingLevel };
 
     const model = rest.slice(slash + 1);
-    if (model === "") {
-      throw new Error(`config ${field} "${raw}" has an empty model after "cli/${tool}/" (expected "cli/${tool}/<model>@level")`);
+    if (model.trim() === "" || model.startsWith("/") || model.endsWith("/")) {
+      throw new Error(`config ${field} "${raw}" has a malformed model after "cli/${tool}/" (expected "cli/${tool}/<model>@level")`);
     }
     return { kind: "cli", id, tool, model, level: level as ThinkingLevel };
   }

@@ -249,9 +249,11 @@ test("a cli reviewer can name the agent's model after the tool", () => {
   ]);
 });
 
-test("an empty cli model segment is rejected at config load", () => {
-  const cwd = projectWith(JSON.stringify({ reviewers: ["cli/agy/@high", "b/2@high"], judge: "d/4@medium" }));
-  expect(() => loadRejudgeConfig(cwd)).toThrow(/empty model after "cli\/agy\/"/);
+test("an empty or slash-edged cli model segment is rejected at config load", () => {
+  for (const bad of ["cli/agy/@high", "cli/agy//@high", "cli/agy/gemini-4-carbon/@high"]) {
+    const cwd = projectWith(JSON.stringify({ reviewers: [bad, "b/2@high"], judge: "d/4@medium" }));
+    expect(() => loadRejudgeConfig(cwd), bad).toThrow(/malformed model after "cli\/agy\/"/);
+  }
 });
 
 test("an unknown CLI tool is rejected at config load", () => {

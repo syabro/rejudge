@@ -75,7 +75,8 @@ export interface AcpReviewerOptions {
 interface ConfigOption {
   id?: unknown;
   category?: unknown;
-  options?: { value?: unknown }[];
+  /** Flat entries carry `value`; a grouped entry carries its own `options`. */
+  options?: { value?: unknown; options?: { value?: unknown }[] }[];
 }
 
 interface PermissionOption {
@@ -218,13 +219,19 @@ export class AcpReviewer implements LiveReviewer {
       options.signal?.throwIfAborted();
       // Model first: an agent may offer different effort levels per model.
       const configOptions = await applyModel(peer, session.sessionId, session.configOptions, options);
-      applyEffort(peer, session.sessionId, configOptions, options);
+      // Awaited so the first prompt cannot overtake the level it is supposed to run at.
+      await applyEffort(peer, session.sessionId, configOptions, options);
 
       reviewer = new AcpReviewer(child, peer, session.sessionId, options, stderr);
       return ok(reviewer);
     } catch (error) {
       killGroup(child, "SIGKILL");
       LIVE_CHILDREN.delete(child);
+
+      // The agent started fine; the config asked for a model it does not have.
+      if (error instanceof ModelNotOfferedError) {
+        return err({ model: options.modelId, error: error.message, aborted: false, retryable: false });
+      }
 
       // The abort listener killed the agent, so the error reads as a dead process. It is the
       // user's cancel, not a fault of the tool.
@@ -368,27 +375,37 @@ export class AcpReviewer implements LiveReviewer {
   /** Map one `session/update` notification onto the progress row and the turn's answer text. */
   #onNotification(method: string, params: unknown): void {
     if (method !== "session/update") return;
-    // Any update is proof of work, so the silence clock starts over.
-    this.#peer.restartDeadlines();
-
     const update = (params as { update?: SessionUpdate } | undefined)?.update;
     if (!update) return;
 
     switch (update.sessionUpdate) {
       case "tool_call":
+        this.#markWork();
         this.#onToolCall(update);
         return;
       case "tool_call_update":
+        this.#markWork();
         this.#onToolCallUpdate(update);
         return;
       case "agent_thought_chunk":
       case "agent_message_chunk":
+        this.#markWork();
         this.#onTextChunk(update);
         return;
       default:
-        // usage, available commands, plan, and mode/model changes do not belong on a panel row.
+        // usage, available commands, plan, and mode/model changes do not belong on a panel row,
+        // and they are not work: they must not keep a silent agent alive.
         return;
     }
+  }
+
+  /**
+   * The agent did real work, so the silence clock starts over. Not after a cancel: an agent that
+   * ignores it must run into the deadline instead of extending it.
+   */
+  #markWork(): void {
+    if (this.#aborted) return;
+    this.#peer.restartDeadlines();
   }
 
   #onToolCall(update: SessionUpdate): void {
@@ -497,7 +514,7 @@ export class AcpReviewer implements LiveReviewer {
     if (method !== "session/request_permission") {
       throw new Error(`unsupported client method ${method}`);
     }
-    this.#peer.restartDeadlines();
+    this.#markWork();
 
     const request = params as { options?: PermissionOption[] } | undefined;
     const options = request?.options ?? [];
@@ -589,9 +606,15 @@ async function applyModel(
   if (options.model === undefined) return configOptions;
 
   const knob = (configOptions ?? []).find((option) => option.category === MODEL_CATEGORY);
-  const offered = (knob?.options ?? []).map((option) => String(option.value));
-  if (typeof knob?.id !== "string" || !offered.includes(options.model)) {
-    throw new Error(`${options.tool} does not offer model "${options.model}" — available: ${offered.join(", ") || "none"}`);
+  if (typeof knob?.id !== "string") {
+    throw new ModelNotOfferedError(`${options.tool} has no model setting, so "${options.model}" cannot be selected`);
+  }
+
+  const offered = optionValues(knob);
+  if (!offered.includes(options.model)) {
+    throw new ModelNotOfferedError(
+      `${options.tool} does not offer model "${options.model}" — available: ${offered.join(", ") || "none"}`,
+    );
   }
 
   const requested = { sessionId, configId: knob.id, value: options.model };
@@ -607,20 +630,30 @@ async function applyModel(
     : configOptions;
 }
 
+/** The config named a model the agent does not list. A config error, not a failed start. */
+class ModelNotOfferedError extends Error {}
+
+/** The string values one select option offers. A list may be flat or grouped under headers. */
+function optionValues(knob: ConfigOption): string[] {
+  const entries = (knob.options ?? []).flatMap((entry) => entry.options ?? [entry]);
+  return entries.map((entry) => entry.value).filter((value): value is string => typeof value === "string");
+}
+
 /** Ask for the configured reasoning level when the agent advertises that knob. */
-function applyEffort(
+async function applyEffort(
   peer: JsonRpcPeer,
   sessionId: string,
   configOptions: ConfigOption[] | undefined,
   options: AcpReviewerOptions,
-): void {
+): Promise<void> {
   const knob = (configOptions ?? []).find((option) => option.category === THOUGHT_LEVEL_CATEGORY);
-  const supported = knob?.options?.some((option) => option.value === options.level);
-  if (typeof knob?.id !== "string" || !supported) return;
+  if (typeof knob?.id !== "string" || !optionValues(knob).includes(options.level)) return;
 
   // Best effort: an agent that rejects the call still reviews, at its own default level.
   const requested = { sessionId, configId: knob.id, value: options.level };
-  void peer.request("session/set_config_option", requested, HANDSHAKE_TIMEOUT_MS).catch((error: unknown) => {
+  try {
+    await peer.request("session/set_config_option", requested, HANDSHAKE_TIMEOUT_MS);
+  } catch (error) {
     options.debugLog?.write({
       t: Date.now(),
       kind: "acp_effort_rejected",
@@ -628,7 +661,7 @@ function applyEffort(
       level: options.level,
       error: error instanceof Error ? error.message : String(error),
     });
-  });
+  }
 }
 
 /** Last-resort permission choice: any option whose id reads as an allow. */
@@ -663,10 +696,15 @@ function detailOf(update: SessionUpdate): string | undefined {
  */
 function describe(cause: unknown, stderr: StderrTail): string {
   const message = cause instanceof Error ? cause.message : String(cause);
-  const tail = stderr.text.trim();
-  if (!(cause instanceof RpcClosedError) || tail === "") return message;
+  if (!(cause instanceof RpcClosedError)) return message;
 
-  return `${message} — stderr: ${tail}`;
+  return withStderr(message, stderr);
+}
+
+/** Append the agent's last stderr lines, when it wrote any. */
+function withStderr(message: string, stderr: StderrTail): string {
+  const tail = stderr.text.trim();
+  return tail === "" ? message : `${message} — stderr: ${tail}`;
 }
 
 /**
@@ -681,7 +719,8 @@ function openFailure(options: AcpReviewerOptions, cause: unknown, stderr: Stderr
 /** A failed turn. A lost or silent process is worth one fresh attempt. */
 function turnFailure(modelId: string, cause: unknown, stderr: StderrTail, idleTimeoutMs: number): AgentFailure {
   if (cause instanceof RpcTimeoutError) {
-    const error = `no activity from the agent for ${Math.round(idleTimeoutMs / 1000)}s`;
+    // A silent agent may be waiting on a login prompt or printing an API error to stderr.
+    const error = withStderr(`no activity from the agent for ${Math.round(idleTimeoutMs / 1000)}s`, stderr);
     return { model: modelId, error, aborted: false, retryable: true };
   }
 

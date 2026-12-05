@@ -93,6 +93,21 @@ function handle(message) {
       return;
     case "session/set_config_option":
       note({ event: "config", params });
+      // The big model offers its own effort levels, grouped under a header like some agents do.
+      if (params?.configId === "model" && params?.value === "big") {
+        respond(id, {
+          configOptions: [
+            {
+              id: "effort",
+              category: "thought_level",
+              type: "select",
+              currentValue: "high",
+              options: [{ group: "levels", name: "Levels", options: [{ value: "high" }, { value: "max" }] }],
+            },
+          ],
+        });
+        return;
+      }
       respond(id, { configOptions: [] });
       return;
     case "session/prompt":

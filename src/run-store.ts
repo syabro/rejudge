@@ -136,9 +136,11 @@ export function listRunHistory(cwd: string, conversationId?: string): RunHistory
 
 /** Short tool names of the CLI reviewers recorded in a saved run, in panel order. */
 export function cliToolsOfManifest(reviewers: readonly RunSessionRef[]): string[] {
-  return reviewers
+  const tools = reviewers
     .filter((reviewer) => reviewer.kind === "cli")
     .map((reviewer) => reviewer.modelId.slice(CLI_PREFIX.length).split("/")[0]);
+
+  return [...new Set(tools)];
 }
 
 /** Root for all persisted runs, e.g. `/tmp/rejudge/runs`. */

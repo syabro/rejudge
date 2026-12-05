@@ -116,14 +116,25 @@ test("the configured model is selected before the effort level", async () => {
   ]);
 });
 
-test("a model the agent does not offer fails the start and lists what it offers", async () => {
+// The effort levels come from the list the agent returns after the model switch: the default
+// model offers xhigh, the big one does not, so nothing is sent for it.
+test("the effort level is checked against the selected model's own levels", async () => {
+  const record = await withReviewer("ok", { model: "big", level: "xhigh" }, async (reviewer) => {
+    await reviewer.prompt("anything");
+  });
+
+  const configs = recordedEvents(record).filter((entry) => entry.event === "config");
+  expect(configs.map((entry) => entry.params)).toMatchObject([{ configId: "model", value: "big" }]);
+});
+
+test("a model the agent does not offer fails as a config error and lists what it offers", async () => {
   process.env.FAKE_ACP_MODE = "ok";
 
   const opened = await AcpReviewer.open(reviewerOptions({ model: "huge" }));
 
   expect(opened.isErr()).toBe(true);
   if (opened.isErr()) {
-    expect(opened.error.error).toMatch(/does not offer model "huge".*small, big/);
+    expect(opened.error.error).toBe('agy does not offer model "huge" — available: small, big');
     expect(opened.error.retryable).toBe(false);
   }
 });
