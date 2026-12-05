@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-ai";
+import { ACP_TOOLS, isAcpTool, type AcpTool } from "./acp/agents.ts";
 
 /** The reasoning levels Pi accepts (lowercase only; "off" is not one of them). */
 export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
@@ -13,17 +14,36 @@ export const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
 ];
 
 /**
- * One model to run plus the reasoning level to run it at. In the config file the two are written
- * as a single string, `provider/model@level` (CFG-030, e.g. `opencode-go/glm-5.3-flash@high`);
+ * One reviewer or judge to run plus the reasoning level to run it at. In the config file the two
+ * are written as a single string, `provider/model@level` (CFG-030, e.g.
+ * `opencode-go/glm-5.3-flash@high`) or `cli/<tool>@level` for an installed CLI agent (PNL-092);
  * {@link parseModelSpec} splits them. The level is REQUIRED — there is no default, because a
  * forgotten level would quietly run a model with reasoning off.
  */
-export interface ModelSpec {
+export type ModelSpec = ModelSpecModel | ModelSpecCli;
+
+/** A Pi model reached with provider credentials. */
+export interface ModelSpecModel {
+  kind: "model";
   /** The bare `provider/model` id (no `@level` suffix). */
   id: string;
   /** Reasoning level to run this model at, parsed from the `@level` suffix. */
   level: ThinkingLevel;
 }
+
+/** An installed CLI agent, run over the Agent Client Protocol with its own tools and login. */
+export interface ModelSpecCli {
+  kind: "cli";
+  /** The `cli/<tool>` id (no `@level` suffix), as written and displayed. */
+  id: string;
+  /** Which built-in adapter starts this agent. */
+  tool: AcpTool;
+  /** Reasoning level to request from the agent, when it advertises that knob. */
+  level: ThinkingLevel;
+}
+
+/** The config prefix that names a CLI agent instead of a provider model. */
+export const CLI_PREFIX = "cli/";
 
 /** Two or more reviewers plus one judge, each carrying its own reasoning level. */
 export interface RejudgeConfig {
@@ -134,11 +154,15 @@ export function loadRejudgeConfigFromPath(path: string): RejudgeConfig {
     throw new Error(`config "judge" must be a non-empty model ID`);
   }
 
-  return {
-    reviewers: (reviewers as string[]).map((m, i) => parseModelSpec(m, `reviewers[${i}]`)),
-    judge: parseModelSpec(judge, "judge"),
-    debugLog: parseDebugLog(cfg.debugLog),
-  };
+  const specs = (reviewers as string[]).map((m, i) => parseModelSpec(m, `reviewers[${i}]`));
+  const judgeSpec = parseModelSpec(judge, "judge");
+  if (judgeSpec.kind === "cli") {
+    throw new Error(
+      `config judge "${judge}" must be a model — the judge re-questions reviewers through ask_panel, which only an in-process Pi session provides`,
+    );
+  }
+
+  return { reviewers: specs, judge: judgeSpec, debugLog: parseDebugLog(cfg.debugLog) };
 }
 
 /**
@@ -150,6 +174,16 @@ function parseDebugLog(value: unknown): boolean {
   if (value === undefined || value === null) return false;
   if (typeof value === "boolean") return value;
   throw new Error(`config "debugLog" must be a boolean (got: ${JSON.stringify(value)})`);
+}
+
+/** Short tool names of the CLI reviewers in a panel, in panel order. */
+export function cliTools(reviewers: readonly ModelSpec[]): AcpTool[] {
+  return reviewers.flatMap((reviewer) => (reviewer.kind === "cli" ? [reviewer.tool] : []));
+}
+
+/** True when every reviewer of this panel can be reopened later, so none of them is a CLI tool. */
+export function isPanelResumable(reviewers: readonly ModelSpec[]): boolean {
+  return reviewers.every((reviewer) => reviewer.kind === "model");
 }
 
 /**
@@ -180,11 +214,22 @@ function parseModelSpec(raw: string, field: string): ModelSpec {
     );
   }
 
+  if (id.startsWith(CLI_PREFIX)) {
+    const tool = id.slice(CLI_PREFIX.length);
+    if (!isAcpTool(tool)) {
+      throw new Error(
+        `config ${field} "${raw}" names an unknown CLI tool "${tool}" — supported: ${ACP_TOOLS.join(", ")}`,
+      );
+    }
+    return { kind: "cli", id, tool, level: level as ThinkingLevel };
+  }
+
   // Mirror resolveModel's shape check so a malformed id (missing/edge "/") fails at config-load.
   const slash = id.indexOf("/");
   if (slash < 1 || slash === id.length - 1) {
     throw new Error(`config ${field} "${raw}" has a malformed model id "${id}" (expected "provider/model@level")`);
   }
 
-  return { id, level: level as ThinkingLevel };
+  return { kind: "model", id, level: level as ThinkingLevel };
 }
+

@@ -13,7 +13,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Model, ThinkingLevel } from "@earendil-works/pi-ai";
 import { err, ok, type Result } from "neverthrow";
-import type { ModelSpec } from "./config.ts";
+import { AcpReviewer } from "./acp/reviewer.ts";
+import type { ModelSpec, ModelSpecCli } from "./config.ts";
 import type { DebugLog } from "./debug-log.ts";
 import {
   JUDGE_ROLE_KEY,
@@ -486,15 +487,27 @@ async function executeAgent(
   }
 }
 
+/** How many times one CLI reviewer turn is attempted before the run fails. */
+const ACP_ATTEMPTS = 2;
+
 /**
- * Run a reviewer or judge end-to-end. Returns a structured failure instead of throwing and keeps
- * the live conversation open only on success, so the caller can follow up or dispose it.
+ * Run one reviewer, a Pi model session or an installed CLI agent over ACP. Returns a structured
+ * failure instead of throwing and keeps the live conversation open only on success, so the
+ * caller can follow up or dispose it.
  */
 export function runAgent(
   spec: ModelSpec,
   prompt: string,
   options: RunAgentOptions,
 ): Promise<Result<AgentResult, AgentFailure>> {
+  if (spec.kind === "cli") {
+    // The config already rejects a CLI judge; this only narrows the option type for TypeScript.
+    if (options.role === "judge") {
+      return Promise.resolve(err({ model: spec.id, error: "a CLI tool cannot be the judge", aborted: false }));
+    }
+    return runAcpAgent(spec, prompt, options);
+  }
+
   // The spec is the single source of the reasoning level.
   return executeAgent(spec.id, prompt, { ...options, level: spec.level }, { retryEmpty: true, disposeOnFailure: true });
 }
@@ -539,6 +552,86 @@ export function wrapPiSession(
       session.dispose();
     },
   };
+}
+
+/**
+ * Emit the lifecycle pair for a reviewer that failed before its first turn, so its row leaves
+ * "waiting…" and shows the failure instead.
+ */
+export function emitFailedAttempt(
+  activitySink: ActivitySink | undefined,
+  identity: { roleKey: RoleKey; modelId: string },
+  failure: AgentFailure,
+): void {
+  if (!activitySink) return;
+
+  const t = Date.now();
+  activitySink({ kind: "model_start", t, roleKey: identity.roleKey, model: identity.modelId, role: "reviewer" });
+  activitySink({
+    kind: "model_end",
+    t,
+    roleKey: identity.roleKey,
+    model: identity.modelId,
+    role: "reviewer",
+    status: failure.aborted ? "cancelled" : "error",
+    durationMs: 0,
+    error: failure.error,
+  });
+}
+
+/**
+ * Start a CLI reviewer's ACP server, run the first turn, and retry once on a fresh session if the
+ * process dies or stalls. Follow-ups never retry, because a new session would answer without the
+ * analysis it is being asked about.
+ */
+async function runAcpAgent(
+  spec: ModelSpecCli,
+  prompt: string,
+  options: CommonAgentOptions & ReviewerAgentOptions,
+): Promise<Result<AgentResult, AgentFailure>> {
+  if (options.signal?.aborted) {
+    return err({ model: spec.id, error: "cancelled before the panel started", aborted: true });
+  }
+
+  const roleKey = options.roleKey ?? panelRoleKey(0);
+
+  for (let attempt = 1; ; attempt++) {
+    const canRetry = (failure: AgentFailure): boolean =>
+      Boolean(failure.retryable) && attempt < ACP_ATTEMPTS && !options.signal?.aborted;
+
+    const opened = await AcpReviewer.open({
+      tool: spec.tool,
+      cwd: options.cwd ?? process.cwd(),
+      roleKey,
+      modelId: spec.id,
+      level: spec.level,
+      activitySink: options.activitySink,
+      debugLog: options.debugLog,
+      fullTools: Boolean(options.fullTools),
+      signal: options.signal,
+    });
+
+    if (opened.isErr()) {
+      if (canRetry(opened.error)) continue;
+
+      emitFailedAttempt(options.activitySink, { roleKey, modelId: spec.id }, opened.error);
+      return err(opened.error);
+    }
+
+    const reviewer = opened.value;
+    const turn = await reviewer.prompt(prompt, options.signal);
+    if (turn.isOk()) {
+      return ok({ roleKey, modelId: spec.id, text: turn.value, reviewer });
+    }
+
+    await reviewer.dispose();
+    if (canRetry(turn.error)) continue;
+
+    return err(turn.error);
+  }
+
+  // TypeScript only: every path above returns or continues, so the loop cannot fall through.
+  throw new Error(`unreachable: cli/${spec.tool} exhausted its attempts`);
 }
 
 /** Build one panel result around a session that just finished its first turn. */

@@ -346,7 +346,7 @@ test("a session with ask_panel in customTools + allow-list activates it", async 
 integrationTest("ask_panel serializes repeated follow-ups to one live panel session", async () => {
   const session = await createInnerAgentSession(STUB, { level: "minimal" });
   const firstTurn = await runAgent(
-    { id: STUB, level: "minimal" },
+    { kind: "model", id: STUB, level: "minimal" },
     "Reply with exactly the word: PONG. Nothing else.",
     { role: "reviewer", roleKey: "panel-1", existingSession: session },
   );

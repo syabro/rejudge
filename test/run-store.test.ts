@@ -22,16 +22,16 @@ test("newRunId is sortable (timestamp first) and filename-safe", () => {
 test("writeManifest then readManifest round-trips", () => {
   const runId = newRunId();
   const manifest: RunManifest = {
-    version: 4,
+    version: 5,
     runId,
     cwd: "/some/project",
     createdAt: new Date(0).toISOString(),
     fullTools: false,
     reviewers: [
-      { roleKey: "panel-1", modelId: "prov/a", level: "xhigh", file: "/runs/a.jsonl" },
-      { roleKey: "panel-2", modelId: "prov/b", level: "high", file: "/runs/b.jsonl" },
+      { roleKey: "panel-1", modelId: "prov/a", level: "xhigh", kind: "model", file: "/runs/a.jsonl" },
+      { roleKey: "panel-2", modelId: "prov/b", level: "high", kind: "model", file: "/runs/b.jsonl" },
     ],
-    judge: { roleKey: "judge", modelId: "prov/judge", level: "medium", file: "/runs/judge.jsonl" },
+    judge: { roleKey: "judge", modelId: "prov/judge", level: "medium", kind: "model", file: "/runs/judge.jsonl" },
   };
   try {
     writeManifest(manifest);
@@ -47,15 +47,15 @@ test("readManifest returns undefined for an unknown run", () => {
 
 test("readManifest rejects legacy or invalid role-key routing", () => {
   const valid = {
-    version: 4,
+    version: 5,
     cwd: "/some/project",
     createdAt: new Date(0).toISOString(),
     fullTools: false,
     reviewers: [
-      { roleKey: "panel-1", modelId: "prov/shared", level: "minimal", file: "/runs/a.jsonl" },
-      { roleKey: "panel-2", modelId: "prov/shared", level: "minimal", file: "/runs/b.jsonl" },
+      { roleKey: "panel-1", modelId: "prov/shared", level: "minimal", kind: "model", file: "/runs/a.jsonl" },
+      { roleKey: "panel-2", modelId: "prov/shared", level: "minimal", kind: "model", file: "/runs/b.jsonl" },
     ],
-    judge: { roleKey: "judge", modelId: "prov/shared", level: "minimal", file: "/runs/judge.jsonl" },
+    judge: { roleKey: "judge", modelId: "prov/shared", level: "minimal", kind: "model", file: "/runs/judge.jsonl" },
   };
   const invalid = [
     { ...valid, version: 3 },

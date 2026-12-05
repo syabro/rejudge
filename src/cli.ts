@@ -13,15 +13,16 @@ import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { combinePromptInput, parseCliArgs, USAGE } from "./cli-args.ts";
-import { resolveRejudgeConfig } from "./config.ts";
+import { cliTools, resolveRejudgeConfig } from "./config.ts";
 import { progressTitle } from "./progress.ts";
 import { configureHttpDispatcher } from "./http-dispatcher.ts";
 import { formatFailure, runReview } from "./review.ts";
-import { listRunHistory, readManifest } from "./run-store.ts";
+import { cliToolsOfManifest, listRunHistory, readManifest } from "./run-store.ts";
 import { resolveReviewerToolNames } from "./runner.ts";
 import { createStderrSink } from "./stderr-sink.ts";
 import { createTtyProgress, shouldDrawLiveBlock } from "./tty-progress.ts";
 import { formatReviewMode, reviewMode, type ReviewerToolPolicy } from "./review-mode.ts";
+import { flatSafetyLine, savedRunLine } from "./run-summary.ts";
 import { formatReviewAnswerOutput } from "./terminal-markdown.ts";
 
 // Pi keeps Node-only OAuth flows behind variable imports. Register the statically bundled
@@ -123,6 +124,11 @@ async function main(): Promise<number> {
   }
 
   const liveBlock = shouldDrawLiveBlock(process.stderr);
+  // A resume restores its saved policy; current CLI flags never widen or narrow it.
+  const manifest = args.resume ? readManifest(args.resume) : undefined;
+  // The safety line describes the run that is actually happening: a resumed run's panel comes
+  // from its manifest, not from whatever the config says today.
+  const cliReviewers = manifest ? cliToolsOfManifest(manifest.reviewers) : cliTools(config.reviewers);
   if (!liveBlock) {
     console.error(`config: ${path}`);
     const showSpec = (m: { id: string; level: string }): string => `${m.id}@${m.level}`;
@@ -151,22 +157,16 @@ async function main(): Promise<number> {
     if (args.resume) {
       console.error(`resuming run ${args.resume} (this takes a few minutes)…`);
     } else {
-      console.error(
-        args.fullTools
-          ? "unsafe: inner agents can edit/write/run bash in this directory"
-          : "read-only: inner agents limited to read/grep/find/ls",
-      );
+      console.error(flatSafetyLine({ fullTools: args.fullTools, cli: cliReviewers }));
       console.error("running Rejudge on real models (this takes a few minutes)…");
     }
   }
 
-  // A resume restores its saved policy; current CLI flags never widen or narrow it.
-  const manifest = liveBlock && args.resume ? readManifest(args.resume) : undefined;
   let toolPolicy: ReviewerToolPolicy | undefined;
   if (liveBlock && (!args.resume || manifest)) {
     const fullTools = manifest?.fullTools ?? args.fullTools;
     try {
-      toolPolicy = { fullTools, tools: await resolveReviewerToolNames(cwd, fullTools) };
+      toolPolicy = { fullTools, tools: await resolveReviewerToolNames(cwd, fullTools), cli: cliReviewers };
     } catch (err) {
       console.error(`rejudge: could not resolve reviewer tools (${msg(err)})`);
       return 1;
@@ -213,12 +213,7 @@ async function main(): Promise<number> {
   process.stdout.write(formatReviewAnswerOutput(result.value.answer));
   // Surface the run id so a later, separate invocation can follow up (SYN-029). A resume extends
   // the same run rather than saving a new one.
-  const id = result.value.runId;
-  console.error(
-    args.resume
-      ? `run ${id} extended — follow up again: rejudge --resume ${id} "<question>"`
-      : `run saved as ${id} — follow up: rejudge --resume ${id} "<question>"`,
-  );
+  console.error(savedRunLine(result.value, { resumed: Boolean(args.resume), surface: "cli" }));
   return 0;
 }
 

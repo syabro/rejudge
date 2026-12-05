@@ -1,0 +1,608 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { err, ok, type Result } from "neverthrow";
+import type { ThinkingLevel } from "@earendil-works/pi-ai";
+import type { DebugLog } from "../debug-log.ts";
+import type { ActivitySink, RoleKey, RunStatus } from "../events.ts";
+import type { AgentFailure, LiveReviewer } from "../live-reviewer.ts";
+import { ACP_LAUNCH, type AcpTool } from "./agents.ts";
+import { JsonRpcPeer, RpcClosedError, RpcTimeoutError } from "./protocol.ts";
+
+/** ACP protocol version this client speaks. */
+const PROTOCOL_VERSION = 1;
+
+/** Hard cap on one turn. Past this the agent is killed and the turn fails. */
+export const TURN_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Handshake deadline: long enough for a cold CLI, short enough to fail instead of hanging. */
+const HANDSHAKE_TIMEOUT_MS = 60 * 1000;
+
+/** Wait after `session/cancel` before killing, so the agent can report `cancelled`. */
+const CANCEL_GRACE_MS = 5 * 1000;
+
+/** Wait between SIGTERM and SIGKILL when stopping the whole process group. */
+const KILL_GRACE_MS = 3 * 1000;
+
+/** Throttle for streamed text updates, since one event per chunk would flood the renderer. */
+const STREAM_UPDATE_MS = 200;
+
+/** The config-option category each agent uses for reasoning effort, whatever it calls it. */
+const THOUGHT_LEVEL_CATEGORY = "thought_level";
+
+/**
+ * Live child processes, killed synchronously when this process exits. The CLI ends with
+ * `process.exit()`, which would otherwise leave each agent's process group running headless.
+ */
+const LIVE_CHILDREN = new Set<ChildProcess>();
+process.once("exit", () => {
+  for (const child of LIVE_CHILDREN) {
+    killGroup(child, "SIGKILL");
+  }
+});
+
+export interface AcpReviewerOptions {
+  tool: AcpTool;
+  /** Working directory the agent's own tools operate in. */
+  cwd: string;
+  roleKey: RoleKey;
+  /** Display/log id, e.g. `cli/claude`. */
+  modelId: string;
+  /** Reasoning level to request from the agent, when it advertises one. */
+  level: ThinkingLevel;
+  activitySink?: ActivitySink;
+  debugLog?: DebugLog;
+  /** Override how the agent is started (tests, and a future custom adapter). */
+  launch?: { command: string; args: string[] };
+  /** Cap on one turn. Defaults to {@link TURN_TIMEOUT_MS}. */
+  turnTimeoutMs?: number;
+  /** The run opted into full tools, so a standing permission grant is what it asked for. */
+  fullTools?: boolean;
+  /** Cancels a turn and the startup handshake, so an aborted run stops starting agents. */
+  signal?: AbortSignal;
+}
+
+interface ConfigOption {
+  id?: unknown;
+  category?: unknown;
+  options?: { value?: unknown }[];
+}
+
+interface PermissionOption {
+  optionId?: unknown;
+  kind?: unknown;
+}
+
+interface SessionUpdate {
+  sessionUpdate?: unknown;
+  toolCallId?: unknown;
+  title?: unknown;
+  kind?: unknown;
+  name?: unknown;
+  status?: unknown;
+  content?: { type?: unknown; text?: unknown };
+}
+
+/** One tool step the agent reported and the progress row is currently showing. */
+interface OpenTool {
+  id: string;
+  name: string;
+  detail?: string;
+  startedAt: number;
+}
+
+/** One streamed thinking/writing step. */
+interface OpenStream {
+  name: string;
+  startedAt: number;
+  updatedAt: number;
+}
+
+/**
+ * One reviewer running as an external agent over ACP.
+ *
+ * The instance holds what only a live agent has: its child process, the ACP session, the answer
+ * text of the current turn, and the single tool and text steps the progress model can show.
+ * The reviewer keeps its own tools, so Rejudge grants nothing and the safety line names it
+ * separately. Tool steps and answer text arrive as `session/update` notifications, which is
+ * also why there is no per-CLI output parsing.
+ */
+export class AcpReviewer implements LiveReviewer {
+  readonly #child: ChildProcess;
+  readonly #peer: JsonRpcPeer;
+  readonly #sessionId: string;
+  readonly #options: AcpReviewerOptions;
+  #text = "";
+  #aborted = false;
+  #disposed = false;
+  #openTool: OpenTool | undefined;
+  #stream: OpenStream | undefined;
+  /** Pending grace timer between `session/cancel` and the kill. */
+  #cancelTimer: NodeJS.Timeout | undefined;
+
+  private constructor(
+    child: ChildProcess,
+    peer: JsonRpcPeer,
+    sessionId: string,
+    options: AcpReviewerOptions,
+  ) {
+    this.#child = child;
+    this.#peer = peer;
+    this.#sessionId = sessionId;
+    this.#options = options;
+  }
+
+  /**
+   * Start the tool's ACP server and open one session in `cwd`. Startup failures (a missing
+   * login, a broken adapter, a crashed handshake) are `retryable` only when the process itself
+   * died or ran past the handshake deadline.
+   */
+  static async open(options: AcpReviewerOptions): Promise<Result<AcpReviewer, AgentFailure>> {
+    const launch = options.launch ?? ACP_LAUNCH[options.tool];
+    const child = spawn(launch.command, launch.args, {
+      cwd: options.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      // Own process group so a cancel takes the adapter's children down with it.
+      detached: process.platform !== "win32",
+      env: childEnv(),
+      windowsHide: true,
+    });
+    LIVE_CHILDREN.add(child);
+
+    const abortHandshake = (): void => killGroup(child, "SIGKILL");
+    options.signal?.addEventListener("abort", abortHandshake, { once: true });
+
+    // The peer exists before the reviewer does, so it routes to a reviewer that open() fills in.
+    let reviewer: AcpReviewer | undefined;
+    const peer = new JsonRpcPeer(child, {
+      onNotification: (method, params) => {
+        if (reviewer) {
+          reviewer.#onNotification(method, params);
+        }
+      },
+      onRequest: (method, params) => {
+        if (!reviewer) throw new Error("no requests are expected during the handshake");
+        return reviewer.#onRequest(method, params);
+      },
+      log: options.debugLog ? (record) => options.debugLog?.write(record) : undefined,
+    });
+
+    // Drained, never displayed: an unread stderr pipe eventually blocks the agent's own writes.
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", () => {});
+    child.once("exit", () => LIVE_CHILDREN.delete(child));
+    // A write into an agent that already died fails the write, not the run.
+    child.stdin?.on("error", () => {});
+
+    try {
+      await peer.request(
+        "initialize",
+        {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        },
+        HANDSHAKE_TIMEOUT_MS,
+      );
+
+      const session = await peer.request<{ sessionId?: unknown; configOptions?: ConfigOption[] }>(
+        "session/new",
+        { cwd: options.cwd, mcpServers: [] },
+        HANDSHAKE_TIMEOUT_MS,
+      );
+      if (typeof session.sessionId !== "string" || session.sessionId === "") {
+        throw new Error("agent returned no session id");
+      }
+
+      options.signal?.throwIfAborted();
+      applyEffort(peer, session.sessionId, session.configOptions, options);
+
+      reviewer = new AcpReviewer(child, peer, session.sessionId, options);
+      return ok(reviewer);
+    } catch (error) {
+      killGroup(child, "SIGKILL");
+      LIVE_CHILDREN.delete(child);
+      return err(openFailure(options, error));
+    } finally {
+      options.signal?.removeEventListener("abort", abortHandshake);
+    }
+  }
+
+  get aborted(): boolean {
+    return this.#aborted;
+  }
+
+  /** One turn in this conversation. Never throws; a dead agent fails the turn, not the run. */
+  async prompt(text: string, signal?: AbortSignal): Promise<Result<string, AgentFailure>> {
+    const { modelId, roleKey } = this.#options;
+    const sink = this.#options.activitySink;
+    const fail = (error: string, extra: Partial<AgentFailure> = {}): Result<string, AgentFailure> =>
+      err({ model: modelId, error, aborted: false, ...extra });
+
+    if (this.#disposed) return fail("agent process is gone");
+    if (signal?.aborted || this.#aborted) return fail("cancelled before the turn", { aborted: true });
+
+    const startedAt = Date.now();
+    let status: RunStatus = "error";
+    let endError: string | undefined;
+
+    const onAbort = (): void => {
+      this.#aborted = true;
+      this.#peer.notify("session/cancel", { sessionId: this.#sessionId });
+      // The agent must answer the pending prompt with `cancelled`; only a silent one gets killed.
+      this.#cancelTimer = setTimeout(() => killGroup(this.#child, "SIGTERM"), CANCEL_GRACE_MS);
+      this.#cancelTimer.unref?.();
+    };
+
+    this.#text = "";
+    sink?.({ kind: "model_start", t: startedAt, roleKey, model: modelId, role: "reviewer" });
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      const result = await this.#peer.request<{ stopReason?: unknown }>(
+        "session/prompt",
+        { sessionId: this.#sessionId, prompt: [{ type: "text", text }] },
+        this.#options.turnTimeoutMs ?? TURN_TIMEOUT_MS,
+      );
+
+      const outcome = this.#turnOutcome(result.stopReason);
+      if (outcome.isErr()) {
+        endError = outcome.error.error;
+        if (outcome.error.retryable) {
+          killGroup(this.#child, "SIGKILL");
+        }
+        return outcome;
+      }
+
+      status = "done";
+      return ok(outcome.value);
+    } catch (error) {
+      // A cancel the agent ignored ends as a killed process; that is the user's abort, not a fault.
+      const cancelled = this.#aborted || Boolean(signal?.aborted);
+      const failure = cancelled
+        ? { model: modelId, error: "cancelled", aborted: true }
+        : turnFailure(modelId, error);
+
+      endError = failure.error;
+      if (failure.retryable) {
+        killGroup(this.#child, "SIGKILL");
+      }
+      return err(failure);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      this.#clearCancelTimer();
+      this.#endStream();
+      this.#endOpenTool();
+      const endedAt = Date.now();
+      sink?.({
+        kind: "model_end",
+        t: endedAt,
+        roleKey,
+        model: modelId,
+        role: "reviewer",
+        status: this.#aborted ? "cancelled" : status,
+        durationMs: endedAt - startedAt,
+        ...(endError ? { error: endError } : {}),
+      });
+    }
+  }
+
+  /** Release the agent. Idempotent — the CLI disposes the panel on several paths. */
+  async dispose(): Promise<void> {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#peer.close("reviewer disposed");
+    this.#clearCancelTimer();
+
+    const exited = new Promise<void>((resolve) => {
+      if (this.#child.exitCode !== null || this.#child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      this.#child.once("exit", () => resolve());
+    });
+
+    if (this.#child.exitCode === null && this.#child.signalCode === null) {
+      killGroup(this.#child, "SIGTERM");
+    }
+    const hard = setTimeout(() => killGroup(this.#child, "SIGKILL"), KILL_GRACE_MS);
+    hard.unref?.();
+
+    await exited;
+    clearTimeout(hard);
+    LIVE_CHILDREN.delete(this.#child);
+  }
+
+  /** Send one progress event with this reviewer's fixed identity. */
+  #emit(
+    activity: string,
+    phase: "start" | "update" | "end",
+    extra: { detail?: string; durationMs?: number; aborted?: boolean; t?: number } = {},
+  ): void {
+    const sink = this.#options.activitySink;
+    if (!sink) return;
+
+    sink({
+      kind: "activity",
+      t: extra.t ?? Date.now(),
+      roleKey: this.#options.roleKey,
+      model: this.#options.modelId,
+      activity,
+      ...(extra.detail ? { detail: extra.detail } : {}),
+      phase,
+      ...(extra.durationMs !== undefined ? { durationMs: extra.durationMs } : {}),
+      ...(extra.aborted ? { aborted: true } : {}),
+    });
+  }
+
+  /** Map one `session/update` notification onto the progress row and the turn's answer text. */
+  #onNotification(method: string, params: unknown): void {
+    if (method !== "session/update") return;
+    const update = (params as { update?: SessionUpdate } | undefined)?.update;
+    if (!update) return;
+
+    switch (update.sessionUpdate) {
+      case "tool_call":
+        this.#onToolCall(update);
+        return;
+      case "tool_call_update":
+        this.#onToolCallUpdate(update);
+        return;
+      case "agent_thought_chunk":
+      case "agent_message_chunk":
+        this.#onTextChunk(update);
+        return;
+      default:
+        // usage, available commands, plan, and mode/model changes do not belong on a panel row.
+        return;
+    }
+  }
+
+  #onToolCall(update: SessionUpdate): void {
+    this.#endStream();
+    // The answer is what the agent says after its last tool call, not its running commentary.
+    this.#text = "";
+
+    if (isFinished(update)) return;
+    this.#openToolStep(idOf(update), update);
+  }
+
+  #onToolCallUpdate(update: SessionUpdate): void {
+    const id = idOf(update);
+    const finished = isFinished(update);
+
+    // An update may arrive without its `tool_call`; the step then opens from the update itself.
+    if (!this.#openTool) {
+      if (!finished) {
+        this.#openToolStep(id, update);
+      }
+      return;
+    }
+
+    if (finished) {
+      this.#endOpenTool();
+      return;
+    }
+
+    // A different live call takes over the one row the progress model can show.
+    if (id !== "" && id !== this.#openTool.id) {
+      this.#openToolStep(id, update);
+      return;
+    }
+
+    const detail = detailOf(update);
+    if (!detail) return;
+
+    this.#openTool.detail = detail;
+    this.#emit(this.#openTool.name, "update", { detail });
+  }
+
+  #onTextChunk(update: SessionUpdate): void {
+    const chunk = update.content;
+    if (chunk?.type !== "text" || typeof chunk.text !== "string") return;
+
+    const writing = update.sessionUpdate === "agent_message_chunk";
+    if (writing) {
+      this.#text += chunk.text;
+    }
+    this.#pushStream(writing ? "writing" : "thinking", chunk.text);
+  }
+
+  #openToolStep(id: string, update: SessionUpdate): void {
+    this.#endOpenTool();
+
+    const detail = detailOf(update);
+    const startedAt = Date.now();
+    this.#openTool = { id, name: toolLabel(update), detail, startedAt };
+    this.#emit(this.#openTool.name, "start", { detail, t: startedAt });
+  }
+
+  #endOpenTool(): void {
+    const open = this.#openTool;
+    if (!open) return;
+
+    this.#openTool = undefined;
+    const now = Date.now();
+    this.#emit(open.name, "end", {
+      detail: open.detail,
+      durationMs: now - open.startedAt,
+      aborted: this.#aborted,
+    });
+  }
+
+  /** Show streamed text as one open step, throttled like the Pi path. */
+  #pushStream(name: string, detail: string): void {
+    const now = Date.now();
+    const stream = this.#stream;
+
+    if (!stream || stream.name !== name) {
+      this.#endStream();
+      this.#stream = { name, startedAt: now, updatedAt: now };
+      this.#emit(name, "start", { detail, t: now });
+      return;
+    }
+
+    if (now - stream.updatedAt < STREAM_UPDATE_MS) return;
+
+    stream.updatedAt = now;
+    this.#emit(name, "update", { detail });
+  }
+
+  #endStream(): void {
+    const stream = this.#stream;
+    if (!stream) return;
+
+    this.#stream = undefined;
+    this.#emit(stream.name, "end", {
+      durationMs: Date.now() - stream.startedAt,
+      aborted: this.#aborted,
+    });
+  }
+
+  /** Answer the agent's own requests. Permissions only — no filesystem or terminal was offered. */
+  #onRequest(method: string, params: unknown): unknown {
+    if (method !== "session/request_permission") {
+      throw new Error(`unsupported client method ${method}`);
+    }
+
+    const request = params as { options?: PermissionOption[] } | undefined;
+    const options = request?.options ?? [];
+    const once = options.find((option) => option.kind === "allow_once");
+    const always = options.find((option) => option.kind === "allow_always");
+    // Full-tools runs ask for the standing grant; read-only runs approve one action at a time.
+    const [first, second] = this.#options.fullTools ? [always, once] : [once, always];
+    const chosen = first ?? second ?? allowById(options);
+
+    if (this.#aborted || typeof chosen?.optionId !== "string") {
+      return { outcome: { outcome: "cancelled" } };
+    }
+    return { outcome: { outcome: "selected", optionId: chosen.optionId } };
+  }
+
+  /** Map the agent's stop reason onto a finished answer or a named failure. */
+  #turnOutcome(stopReason: unknown): Result<string, AgentFailure> {
+    const { modelId } = this.#options;
+    const reason = typeof stopReason === "string" ? stopReason : "unknown";
+
+    if (reason === "end_turn") {
+      const text = this.#text.trim();
+      if (text === "") {
+        return err({ model: modelId, error: "returned empty text", aborted: false });
+      }
+      return ok(text);
+    }
+
+    if (reason === "cancelled") {
+      return err({ model: modelId, error: "cancelled", aborted: true });
+    }
+
+    if (reason === "refusal") {
+      return err({ model: modelId, error: "agent refused the request", aborted: false });
+    }
+
+    if (reason === "max_tokens" || reason === "max_turn_requests") {
+      return err({ model: modelId, error: `agent hit its limit (${reason})`, aborted: false });
+    }
+
+    return err({ model: modelId, error: `agent stopped with "${reason}"`, aborted: false });
+  }
+
+  #clearCancelTimer(): void {
+    if (!this.#cancelTimer) return;
+    clearTimeout(this.#cancelTimer);
+    this.#cancelTimer = undefined;
+  }
+}
+
+/** Signal the agent's whole process group — the adapter itself spawns its CLI as a child. */
+function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined) return;
+
+  try {
+    // A negative pid targets the group created by `detached: true`. Not available on Windows.
+    process.kill(-child.pid, signal);
+    return;
+  } catch {
+    // No group to signal — fall back to the adapter process itself.
+  }
+
+  try {
+    child.kill(signal);
+  } catch {
+    // Already gone.
+  }
+}
+
+/** Env for an agent child: drop the markers that tell a CLI it already runs inside itself. */
+function childEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.CLAUDECODE;
+  delete env.CLAUDE_CODE_ENTRYPOINT;
+  delete env.CLAUDE_CODE_SSE_PORT;
+  return env;
+}
+
+/** Ask for the configured reasoning level when the agent advertises that knob. */
+function applyEffort(
+  peer: JsonRpcPeer,
+  sessionId: string,
+  configOptions: ConfigOption[] | undefined,
+  options: AcpReviewerOptions,
+): void {
+  const knob = (configOptions ?? []).find((option) => option.category === THOUGHT_LEVEL_CATEGORY);
+  const supported = knob?.options?.some((option) => option.value === options.level);
+  if (typeof knob?.id !== "string" || !supported) return;
+
+  // Best effort: an agent that rejects the call still reviews, at its own default level.
+  const requested = { sessionId, configId: knob.id, value: options.level };
+  void peer.request("session/set_config_option", requested, HANDSHAKE_TIMEOUT_MS).catch((error: unknown) => {
+    options.debugLog?.write({
+      t: Date.now(),
+      kind: "acp_effort_rejected",
+      roleKey: options.roleKey,
+      level: options.level,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
+/** Last-resort permission choice: any option whose id reads as an allow. */
+function allowById(options: PermissionOption[]): PermissionOption | undefined {
+  return options.find((option) => /allow/i.test(String(option.optionId)));
+}
+
+function isFinished(update: SessionUpdate): boolean {
+  const status = typeof update.status === "string" ? update.status : undefined;
+  return status === "completed" || status === "failed";
+}
+
+function idOf(update: SessionUpdate): string {
+  return typeof update.toolCallId === "string" ? update.toolCallId : "";
+}
+
+/** A short display name for one tool step: the CLI's own kind, else its tool name. */
+function toolLabel(update: SessionUpdate): string {
+  const kind = typeof update.kind === "string" ? update.kind : undefined;
+  const name = typeof update.name === "string" ? update.name : undefined;
+  return (kind ?? name ?? "tool").toLowerCase().slice(0, 24);
+}
+
+/** The step's human-readable subject: the title the agent gave it. */
+function detailOf(update: SessionUpdate): string | undefined {
+  return typeof update.title === "string" && update.title !== "" ? update.title : undefined;
+}
+
+/** Whether a fresh attempt could plausibly succeed: a lost or stalled process. */
+function isRetryable(error: unknown): boolean {
+  return error instanceof RpcTimeoutError || error instanceof RpcClosedError;
+}
+
+/** A failed handshake, classified so a dead process or a stuck startup can be retried. */
+function openFailure(options: AcpReviewerOptions, cause: unknown): AgentFailure {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  const reason = `could not start ${options.tool} over ACP: ${message}`;
+  return { model: options.modelId, error: reason, aborted: false, retryable: isRetryable(cause) };
+}
+
+/** A failed turn, classified the same way. */
+function turnFailure(modelId: string, cause: unknown): AgentFailure {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return { model: modelId, error: message, aborted: false, retryable: isRetryable(cause) };
+}

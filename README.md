@@ -104,6 +104,8 @@ Inside Pi the same package registers a native `rejudge` tool plus the `/rejudge`
 
 Reviewers get read-only tools: `read`, `grep`, `find`, `ls`, `git_diff`, and `web_search` if the host provides one. By default they cannot edit files or run shell commands. The judge gets no access to your workspace at all: it sees the three reports and can ask the reviewers more questions through `ask_panel`, nothing else. The Pi tool never widens any of this.
 
+A reviewer can also be an installed CLI agent (`"cli/claude@high"`, `"cli/agy@high"`, `"cli/devin@high"`). It uses that tool's login and model and keeps its own tools, so the read-only line does not cover it. The run says `mixed` and names the CLI instead. Claude needs the `claude-agent-acp` adapter on `PATH`. The other two start their own `acp` servers. A run with a CLI reviewer cannot be resumed, and the judge must stay a model.
+
 Every run ends with a run ID. `rejudge --resume <run-id> "..."` reopens the same sessions with a new question. The first new turn goes only to the judge, and the reviewers hear it only if the judge calls `ask_panel`.
 
 `rejudge --unsafe "..."` — also spelled `--full` — gives every reviewer `edit`, `write`, and `bash` in your environment. This is not a sandbox. The judge still gets only `ask_panel`. Use it only when you mean for a reviewer to change files and run commands.

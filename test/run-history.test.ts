@@ -17,9 +17,9 @@ test("history finds conversation runs, falls back by directory, and orders by la
     ids.push(runId);
     const file = join(runDir(runId), "session.jsonl");
     const manifest: RunManifest = {
-      version: 4, runId, cwd: directory, createdAt: "2025-12-01T00:00:00.000Z", fullTools: false,
-      reviewers: [{ roleKey: "panel-1", modelId: "provider/model", level: "minimal", file }],
-      judge: { roleKey: "judge", modelId: "provider/model", level: "minimal", file },
+      version: 5, runId, cwd: directory, createdAt: "2025-12-01T00:00:00.000Z", fullTools: false,
+      reviewers: [{ roleKey: "panel-1", modelId: "provider/model", level: "minimal", kind: "model", file }],
+      judge: { roleKey: "judge", modelId: "provider/model", level: "minimal", kind: "model", file },
       conversationId, lastRequestAt, title: "Review history", originalQuestion: "Check history lookup",
     };
     writeManifest(manifest);

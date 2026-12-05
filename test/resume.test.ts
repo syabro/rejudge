@@ -9,7 +9,7 @@ import type { ProgressEvent } from "../src/events.ts";
 import { integrationTest } from "./integration.ts";
 
 const STUB = "opencode-go/glm-5.3-flash";
-const SPEC = { id: STUB, level: "minimal" } as const;
+const SPEC = { kind: "model", id: STUB, level: "minimal" } as const;
 const GOOD: RejudgeConfig = { reviewers: [SPEC, SPEC], judge: SPEC, debugLog: false };
 const DEBUG_GOOD: RejudgeConfig = { ...GOOD, debugLog: true };
 
@@ -27,13 +27,13 @@ test("resuming an unknown run fails with a resume error", async () => {
 test("resuming a run from a different cwd is refused", async () => {
   const runId = newRunId();
   writeManifest({
-    version: 4,
+    version: 5,
     runId,
     cwd: "/totally/different/project",
     createdAt: new Date(0).toISOString(),
     fullTools: false,
-    reviewers: [{ roleKey: "panel-1", modelId: STUB, level: "minimal", file: "/nope.jsonl" }],
-    judge: { roleKey: "judge", modelId: STUB, level: "minimal", file: "/nope.jsonl" },
+    reviewers: [{ roleKey: "panel-1", modelId: STUB, level: "minimal", kind: "model", file: "/nope.jsonl" }],
+    judge: { roleKey: "judge", modelId: STUB, level: "minimal", kind: "model", file: "/nope.jsonl" },
   });
   try {
     const result = await runReview(GOOD, "follow up", { resumeRunId: runId, cwd: process.cwd() });
@@ -50,13 +50,13 @@ test("resuming a run from a different cwd is refused", async () => {
 test("resuming a run whose session files are gone fails with a resume error", async () => {
   const runId = newRunId();
   writeManifest({
-    version: 4,
+    version: 5,
     runId,
     cwd: process.cwd(),
     createdAt: new Date(0).toISOString(),
     fullTools: false,
-    reviewers: [{ roleKey: "panel-1", modelId: STUB, level: "minimal", file: `${runDir(runId)}/gone-reviewer.jsonl` }],
-    judge: { roleKey: "judge", modelId: STUB, level: "minimal", file: `${runDir(runId)}/gone-judge.jsonl` },
+    reviewers: [{ roleKey: "panel-1", modelId: STUB, level: "minimal", kind: "model", file: `${runDir(runId)}/gone-reviewer.jsonl` }],
+    judge: { roleKey: "judge", modelId: STUB, level: "minimal", kind: "model", file: `${runDir(runId)}/gone-judge.jsonl` },
   });
   try {
     const result = await runReview(GOOD, "follow up", { resumeRunId: runId, cwd: process.cwd() });
@@ -185,3 +185,55 @@ integrationTest("a resumed duplicate-model run re-queries only the persisted pan
     rmSync(cwd, { recursive: true, force: true });
   }
 }, 300_000);
+
+// PNL-092: a CLI reviewer's conversation lives in a child process, so the run cannot be resumed
+// in a later process. The refusal must say that instead of "session files missing".
+test("resuming a run that used CLI reviewers is refused with the reason", async () => {
+  const runId = newRunId();
+  writeManifest({
+    version: 5,
+    runId,
+    cwd: process.cwd(),
+    createdAt: new Date(0).toISOString(),
+    fullTools: false,
+    reviewers: [{ roleKey: "panel-1", modelId: "cli/agy", level: "high", kind: "cli", file: "" }],
+    judge: { roleKey: "judge", modelId: STUB, level: "minimal", kind: "model", file: `${runDir(runId)}/judge.jsonl` },
+  });
+  try {
+    const result = await runReview(GOOD, "follow up", { resumeRunId: runId, cwd: process.cwd() });
+    expect(result.isErr()).toBe(true);
+    if (result.isErr()) {
+      expect(result.error.stage).toBe("resume");
+      expect(result.error.error).toMatch(/cli\/agy/);
+      expect(result.error.error).toMatch(/cannot be resumed/i);
+    }
+  } finally {
+    rmSync(runDir(runId), { recursive: true, force: true });
+  }
+});
+
+// The preflight runs before the panel: a missing agent executable must cost nothing — no model
+// call, no started reviewer. PATH is emptied so the lookup fails deterministically.
+test("a missing CLI tool fails the run before any reviewer starts", async () => {
+  const config = {
+    ...GOOD,
+    reviewers: [{ kind: "cli", id: "cli/agy", tool: "agy", level: "high" }, SPEC],
+  } satisfies typeof GOOD;
+  const events: ProgressEvent[] = [];
+  const previousPath = process.env.PATH;
+  process.env.PATH = mkdtempSync(join(tmpdir(), "rejudge-empty-path-"));
+  try {
+    const result = await runReview(config, "say something", { activitySink: (event) => events.push(event) });
+    expect(result.isErr()).toBe(true);
+    if (result.isErr()) {
+      expect(result.error.stage).toBe("panel");
+      expect(result.error.error).toMatch(/cli\/agy needs "agy"/);
+    }
+    // Nothing was attempted: the only lifecycle pair is the failed CLI row.
+    const started = events.filter((event) => event.kind === "model_start");
+    expect(started).toHaveLength(1);
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+  }
+});

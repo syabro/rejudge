@@ -12,8 +12,8 @@ const { runAgent } = await import("../src/runner.ts");
 const { runPanel } = await import("../src/panel.ts");
 
 const mockedRunAgent = vi.mocked(runAgent);
-const SLOW: ModelSpec = { id: "provider/slow", level: "minimal" };
-const FAILS: ModelSpec = { id: "provider/fails", level: "minimal" };
+const SLOW: ModelSpec = { kind: "model", id: "provider/slow", level: "minimal" };
+const FAILS: ModelSpec = { kind: "model", id: "provider/fails", level: "minimal" };
 
 function fakeResult(modelId: string): AgentResult {
   return {

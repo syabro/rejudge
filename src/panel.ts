@@ -16,7 +16,7 @@ export interface RunPanelOptions {
   activitySink?: ActivitySink;
   fullTools?: boolean;
   reviewerTools?: readonly string[];
-  sessionManagers?: SessionManager[];
+  sessionManagers?: (SessionManager | undefined)[];
   promptAdds?: (string | undefined)[];
 }
 

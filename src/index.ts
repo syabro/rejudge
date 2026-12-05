@@ -6,9 +6,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { resolveRejudgeConfig } from "./config.ts";
+import { cliTools, resolveRejudgeConfig } from "./config.ts";
 import type { ActivitySink } from "./events.ts";
 import { formatFailure, runReview } from "./review.ts";
+import { savedRunLine } from "./run-summary.ts";
 import { resolveReviewerToolNames } from "./runner.ts";
 import {
   applyEvent,
@@ -18,7 +19,7 @@ import {
   type ProgressSnapshot,
 } from "./progress.ts";
 import { reviewMode } from "./review-mode.ts";
-import { listRunHistory, type RunHistory } from "./run-store.ts";
+import { cliToolsOfManifest, listRunHistory, readManifest, type RunHistory } from "./run-store.ts";
 
 type ToolDetails = ProgressSnapshot | { history: RunHistory } | undefined;
 
@@ -134,13 +135,16 @@ export default function (pi: ExtensionAPI): void {
 
       // Live progress, scoped to this tool call (a second invocation starts clean). The tree
       // is seeded with every panel + judge row up front, "waiting…" until each model starts.
+      // A resumed run shows the panel it actually resumed, not today's config.
+      const resumed = resumeRunId ? readManifest(resumeRunId) : undefined;
+      const cliReviewers = resumed ? cliToolsOfManifest(resumed.reviewers) : cliTools(config.reviewers);
       const state = createProgressState(
         config.reviewers.map((model) => model.id),
         config.judge.id,
         title,
         prompt,
         reviewMode(resumeRunId),
-        { fullTools: false, tools: reviewerTools },
+        { fullTools: false, tools: reviewerTools, cli: cliReviewers },
       );
 
       // Each update carries an immutable clone in `details` (a late render must never see
@@ -186,9 +190,7 @@ export default function (pi: ExtensionAPI): void {
           : [
               result.value.answer,
               "",
-              resumeRunId
-                ? `Run ID: ${result.value.runId} (resumed). Follow up again with resumeRunId: ${JSON.stringify(result.value.runId)}.`
-                : `Run ID: ${result.value.runId}. Follow up with resumeRunId: ${JSON.stringify(result.value.runId)}.`,
+              savedRunLine(result.value, { resumed: Boolean(resumeRunId), surface: "pi" }),
             ].join("\n");
         return { content: [{ type: "text", text }], details: structuredClone(state) };
       } finally {

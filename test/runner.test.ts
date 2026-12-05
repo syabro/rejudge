@@ -23,7 +23,7 @@ import { integrationTest } from "./integration.ts";
 
 // Flash model for smoke runs; content is irrelevant.
 const STUB = "opencode-go/glm-5.3-flash";
-const spec = (id: string) => ({ id, level: "xhigh" as const });
+const spec = (id: string) => ({ kind: "model" as const, id, level: "xhigh" as const });
 
 interface FakePromptTurn {
   stopReason: string;

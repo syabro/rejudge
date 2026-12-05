@@ -1,0 +1,179 @@
+#!/usr/bin/env node
+// A deterministic Agent Client Protocol server for the transport tests. It speaks the same
+// NDJSON JSON-RPC wire as `agy acp` / `devin acp` / `claude-agent-acp`, but answers from a script,
+// so the client's framing, progress mapping, permission handling, cancel, and failure paths are
+// exercised against a real child process without a model call.
+//
+// FAKE_ACP_MODE: ok (default) | permission | hang | exit | empty | noise | narration | string-id
+// FAKE_ACP_RECORD: file that receives one JSON line per interesting event.
+import { appendFileSync } from "node:fs";
+
+const mode = process.env.FAKE_ACP_MODE ?? "ok";
+const record = process.env.FAKE_ACP_RECORD;
+const sessionId = "fake-session";
+
+let buffer = "";
+let promptId = null;
+let permissionId = 900;
+
+const write = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const note = (entry) => {
+  if (record) appendFileSync(record, `${JSON.stringify(entry)}\n`);
+};
+const respond = (id, result) => write({ jsonrpc: "2.0", id, result });
+
+// Real agents log their own lines to stdout; the client must skip them, not fail.
+process.stdout.write("fake-acp: starting\n");
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newline = buffer.indexOf("\n");
+  while (newline >= 0) {
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (line) handle(JSON.parse(line));
+    newline = buffer.indexOf("\n");
+  }
+});
+
+function handle(message) {
+  const { id, method, params } = message;
+
+  if ((id === 777 || id === "req-abc") && method === undefined) {
+    note({ event: "unknown_request_response", message });
+    return;
+  }
+
+  // A response to our own permission request.
+  if (id === permissionId && method === undefined) {
+    note({ event: "permission", result: message.result });
+    finishTurn();
+    return;
+  }
+
+  switch (method) {
+    case "initialize":
+      respond(id, { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "fake-acp", version: "1" } });
+      if (mode === "unknown-request") {
+        write({ jsonrpc: "2.0", id: 777, method: "vendor/unknown", params: {} });
+      }
+      if (mode === "string-id") {
+        write({ jsonrpc: "2.0", id: "req-abc", method: "vendor/unknown", params: {} });
+      }
+      return;
+    case "session/new":
+      respond(id, {
+        sessionId,
+        configOptions: [
+          {
+            id: "effort",
+            category: "thought_level",
+            type: "select",
+            currentValue: "medium",
+            options: [{ value: "low" }, { value: "high" }, { value: "xhigh" }],
+          },
+        ],
+      });
+      return;
+    case "session/set_config_option":
+      note({ event: "config", params });
+      respond(id, { configOptions: [] });
+      return;
+    case "session/prompt":
+      promptId = id;
+      note({ event: "prompt", text: params?.prompt?.[0]?.text ?? null, sessionId: params?.sessionId ?? null });
+      return startTurn();
+    case "session/cancel":
+      note({ event: "cancel" });
+      if (promptId !== null) {
+        respond(promptId, { stopReason: "cancelled" });
+        promptId = null;
+      }
+      return;
+    default:
+      if (id !== undefined) {
+        write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unknown method ${method}` } });
+      }
+  }
+}
+
+function startTurn() {
+  if (mode === "hang") return;
+  if (mode === "exit") return process.exit(3);
+
+  if (mode === "noise") {
+    // A bare `null` line and a log line that carries a numeric `id` — both must not break us.
+    process.stdout.write("null\n");
+    process.stdout.write('{"id":1,"level":"info","msg":"log line"}\n');
+  }
+
+  if (mode === "narration") {
+    write({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me look first." } },
+      },
+    });
+  }
+
+  write({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-1",
+        title: "Read src/runner.ts",
+        kind: "read",
+        status: "pending",
+      },
+    },
+  });
+  write({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: { sessionUpdate: "tool_call_update", toolCallId: "call-1", status: "completed" },
+    },
+  });
+
+  if (mode === "permission") {
+    write({
+      jsonrpc: "2.0",
+      id: permissionId,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        options: [
+          { optionId: "deny", kind: "reject_once" },
+          { optionId: "allow-once", kind: "allow_once" },
+          { optionId: "allow-always", kind: "allow_always" },
+        ],
+      },
+    });
+    return;
+  }
+
+  finishTurn();
+}
+
+function finishTurn() {
+  const text = mode === "empty" ? "" : "answer from the fake agent";
+  write({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    },
+  });
+  if (promptId !== null) {
+    respond(promptId, { stopReason: "end_turn" });
+    promptId = null;
+  }
+}

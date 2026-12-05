@@ -39,11 +39,11 @@ test("valid config parses each model's id and @level, defaulting debugLog", () =
   const cwd = projectWith(JSON.stringify({ reviewers: ["a/1@xhigh", "b/2@high", "c/3@low"], judge: "d/4@medium" }));
   expect(loadRejudgeConfig(cwd)).toEqual({
     reviewers: [
-      { id: "a/1", level: "xhigh" },
-      { id: "b/2", level: "high" },
-      { id: "c/3", level: "low" },
+      { kind: "model", id: "a/1", level: "xhigh" },
+      { kind: "model", id: "b/2", level: "high" },
+      { kind: "model", id: "c/3", level: "low" },
     ],
-    judge: { id: "d/4", level: "medium" },
+    judge: { kind: "model", id: "d/4", level: "medium" },
     debugLog: false,
   });
 });
@@ -115,8 +115,8 @@ test("fewer than two reviewers are rejected", () => {
 test("two or more reviewers are accepted", () => {
   const two = projectWith(JSON.stringify({ reviewers: ["a/1@high", "b/2@high"], judge: "d/4@medium" }));
   expect(loadRejudgeConfig(two).reviewers).toEqual([
-    { id: "a/1", level: "high" },
-    { id: "b/2", level: "high" },
+    { kind: "model", id: "a/1", level: "high" },
+    { kind: "model", id: "b/2", level: "high" },
   ]);
   const four = projectWith(
     JSON.stringify({ reviewers: ["a/1@high", "b/2@high", "c/3@high", "e/5@high"], judge: "d/4@medium" }),
@@ -226,4 +226,29 @@ test("resolveRejudgeConfig: the missing-config error says where Rejudge looked",
     expect(() => resolveRejudgeConfig(sub)).toThrow(/every parent folder/);
     expect(() => resolveRejudgeConfig(sub)).toThrow(globalPath);
   });
+});
+
+// PNL-092: a reviewer entry can name an installed CLI agent instead of a provider model.
+test("cli reviewers parse into a CLI spec with the level kept", () => {
+  const cwd = projectWith(
+    JSON.stringify({ reviewers: ["cli/claude@medium", "cli/agy@high"], judge: "d/4@medium" }),
+  );
+  expect(loadRejudgeConfig(cwd).reviewers).toEqual([
+    { kind: "cli", id: "cli/claude", tool: "claude", level: "medium" },
+    { kind: "cli", id: "cli/agy", tool: "agy", level: "high" },
+  ]);
+});
+
+test("an unknown CLI tool is rejected at config load", () => {
+  const cwd = projectWith(
+    JSON.stringify({ reviewers: ["cli/not-a-tool@high", "b/2@high"], judge: "d/4@medium" }),
+  );
+  expect(() => loadRejudgeConfig(cwd)).toThrow(/unknown CLI tool "not-a-tool".*claude, agy, devin/i);
+});
+
+test("a CLI tool cannot be the judge, and the error names ask_panel", () => {
+  const cwd = projectWith(
+    JSON.stringify({ reviewers: ["a/1@high", "b/2@high"], judge: "cli/claude@high" }),
+  );
+  expect(() => loadRejudgeConfig(cwd)).toThrow(/judge.*ask_panel/i);
 });

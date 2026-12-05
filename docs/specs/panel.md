@@ -9,6 +9,19 @@ The reusable unit behind the panel is `runReviewer(modelId, prompt, { cwd?, sign
 - Failure is loud, never silent: a malformed/unknown model id, a model/tool/runtime error, or an incomplete run (any stop reason other than a clean `stop`) returns a clear error instead of a partial answer. If a clean run has no visible assistant text, the runner retries in the same session up to three times and still never uses hidden thinking as the answer; a failed retry, or three empty ones, is a clear error.
 - On success the reviewer session stays alive so the judge can re-query it through `ask_panel`; the caller disposes it after the judge finishes.
 
+## CLI reviewers over ACP
+
+A reviewer entry may name an installed CLI agent instead of a provider model: `cli/claude@high`, `cli/agy@high`, `cli/devin@high`. It runs on that tool's paid subscription, uses its own model and login, and keeps its own tools, so Rejudge grants it nothing.
+
+- One Agent Client Protocol client talks to all three tools. `agy acp` and `devin acp` are the tools' own servers; Claude needs the `claude-agent-acp` adapter on PATH. Nothing parses a CLI's output format.
+- The panel receives the agent's answer text after its last tool call and its tool steps as normal progress rows.
+- The `@level` suffix is sent to the agent's thinking-level setting when offered, and ignored otherwise.
+- The judge stays a Pi model because `ask_panel` exists only inside an in-process session. A `cli/*` judge is rejected at config load with that reason.
+- Missing executables are checked once before the panel. A missing agent fails the run before any reviewer starts, naming the tool and install command.
+- A turn has a 5-minute cap. If the process dies or runs past the cap, the turn retries once on a fresh session. Any other failure fails the run.
+- A CLI reviewer's conversation lives in a child process, so the run reports as not resumable and `--resume` refuses it with that reason. Cancel sends `session/cancel`, then stops the whole process group.
+- Group kill is POSIX-only. On Windows only the adapter process stops.
+
 ## Panel fan-out
 
 `runPanel(models, prompt, { cwd?, signal? })` runs the whole panel: it dispatches the byte-identical prompt to every model concurrently — each as its own independent agent (own session, own tool-use path) — and collects one finished result per model.
@@ -230,7 +243,7 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   - the reviewer prompt lists exactly the tools that run granted, from the same source as the session's tool set
   - the prompt states that the run is read-only
 
-- [ ] PNL-092 Run Claude, agy, and Devin as panel reviewers over ACP
+- [x] PNL-092 Run Claude, agy, and Devin as panel reviewers over ACP
   Existing subscriptions can participate in reviews alongside Pi models in both the Rejudge CLI and the Pi extension.
 
   Use one Agent Client Protocol (ACP) client for prompts, progress, results, and follow-up questions. Connect to agy and Devin through their native ACP servers and to Claude through its existing ACP adapter. Do not parse individual CLI output formats.
@@ -244,3 +257,11 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   - Claude, agy, and Devin can each participate in a mixed panel in the CLI and in Pi.
   - Tool activity appears in the progress output. Follow-up questions reach the selected reviewer's existing ACP session.
   - A missing executable is reported before any reviewer starts.
+
+  **Implemented:**
+  - Config accepts `cli/claude@level`, `cli/agy@level`, and `cli/devin@level`. Unknown tools and any `cli/*` judge are rejected at load with the reason.
+  - One ACP client drives all three tools. Reviewer conversations answer follow-ups in the same session, so `ask_panel` reaches a CLI reviewer unchanged.
+  - Tool steps, streamed thinking and writing, and answer text arrive as normal panel progress rows. `@level` is forwarded to the agent's thinking level when advertised.
+  - Missing executables fail the run before the panel starts, naming the tool and install command. Lost or stalled turns retry once.
+  - Manifests record whether each reviewer is a model or a CLI tool. Runs with CLI reviewers report as not resumable, and `--resume` refuses them.
+  - The mode line marks CLI reviewers separately (`mixed … cli: agy`) instead of claiming read-only for the whole panel.

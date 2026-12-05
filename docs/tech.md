@@ -12,7 +12,8 @@ How it's built. Behavior → docs/specs/, product → docs/draft.md. Add tech de
 ## Agents
 - Native `@earendil-works/pi-coding-agent` SDK (`createAgentSession`), in-process. Not `pi -p`, not third-party (pi-subagents, oh-my-pi).
 - Keep reviewer sessions alive through the judge step so `ask_panel` can re-query them.
-- Address agent slots internally by stable role key (`judge`, `panel-1`, `panel-2`, …). Provider/model IDs are configuration and display metadata, never routing keys. Persisted manifest version 4 stores these keys and rejects older ambiguous runs.
+- Address agent slots internally by stable role key (`judge`, `panel-1`, `panel-2`, …). Provider/model IDs are configuration and display metadata, never routing keys. Persisted manifest version 5 stores these keys and whether each reviewer is a model or a CLI tool. Older or ambiguous manifests are rejected.
+- CLI reviewers (PNL-092) run as child processes over the Agent Client Protocol via our JSON-RPC-over-stdio client (`src/acp/protocol.ts`) with no new dependency. One client drives `agy acp`, `devin acp`, and the `claude-agent-acp` adapter. Only the start command differs per CLI. Both runs share one `LiveReviewer` seam, so `ask_panel` and the panel do not care which implementation they got. Process groups are POSIX-only, so a Windows cancel stops only the adapter process.
 - Run history reads optional metadata from the same manifests; malformed history fields are shown as missing rather than invalidating resume routing. CLI and Pi share the lookup result. A successful follow-up refreshes the manifest timestamp without changing the original conversation, question, or title.
 
 ## Runtime & layout

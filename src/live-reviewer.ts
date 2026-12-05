@@ -6,17 +6,20 @@ import type { RoleKey } from "./events.ts";
  * failing agent as structured data instead of parsing a message.
  */
 export interface AgentFailure {
-  /** The `provider/model` id that failed. */
+  /** The `provider/model` or `cli/<tool>` id that failed. */
   model: string;
   /** Human-readable failure reason. */
   error: string;
   /** True only when the failure came from the cancel signal. */
   aborted: boolean;
+  /** True when a fresh attempt on a new session could plausibly succeed (timeout, dead agent). */
+  retryable?: boolean;
 }
 
 /**
- * One reviewer's live conversation. The panel and `ask_panel` talk to this interface instead of
- * the Pi SDK session behind it.
+ * One reviewer's live conversation, whatever runs it. The Pi SDK session and an ACP agent both
+ * answer prompts in the same conversation, so the panel and `ask_panel` never care which one
+ * they got.
  *
  * `prompt` emits `model_start`, `activity`, and `model_end` events, so a follow-up turn renders
  * like the first one.
@@ -34,7 +37,7 @@ export interface LiveReviewer {
 export interface AgentResult {
   /** Stable internal address for this agent slot. */
   roleKey: RoleKey;
-  /** The `provider/model` id this agent ran on. */
+  /** The `provider/model` or `cli/<tool>` id this agent ran on. */
   modelId: string;
   /** The agent's finished answer text. */
   text: string;

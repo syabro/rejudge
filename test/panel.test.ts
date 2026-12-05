@@ -7,7 +7,7 @@ import { integrationTest } from "./integration.ts";
 // distinct sessions) without the latency of the real panel models — those run
 // in the PNL-009 end-to-end demo.
 const STUB = "opencode-go/glm-5.3-flash";
-const SPEC = { id: STUB, level: "minimal" } as const;
+const SPEC = { kind: "model", id: STUB, level: "minimal" } as const;
 
 // Real run, no mocks: one invocation dispatches all three agents and collects
 // three independent finished outputs, one per model id, in input order.
@@ -34,7 +34,7 @@ integrationTest("runPanel fans the same prompt out to three agents and collects 
 // A failure in any single agent surfaces as err naming that model — no partial panel.
 integrationTest("runPanel surfaces a failure instead of returning a partial panel", async () => {
   const result = await runPanel(
-    [SPEC, { id: "opencode-go/not-a-real-model", level: "minimal" }, SPEC],
+    [SPEC, { kind: "model", id: "opencode-go/not-a-real-model", level: "minimal" }, SPEC],
     "Reply with exactly the word: PONG.",
   );
   expect(result.isErr()).toBe(true);

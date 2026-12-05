@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-ai";
-import { VALID_THINKING_LEVELS } from "./config.ts";
+import { CLI_PREFIX, VALID_THINKING_LEVELS } from "./config.ts";
 import { JUDGE_ROLE_KEY, panelRoleKey, type RoleKey } from "./events.ts";
 
 /**
@@ -30,16 +30,18 @@ const MANIFEST = "manifest.json";
 export interface RunSessionRef {
   /** Stable internal address for this session. */
   roleKey: RoleKey;
-  /** The bare `provider/model` id this session ran on. */
+  /** The bare `provider/model` id, or `cli/<tool>` for an external agent, this session ran on. */
   modelId: string;
   /** Reasoning level the session ran at — re-applied on resume (CFG-030). */
   level: ThinkingLevel;
-  /** Absolute path to the session JSONL the SDK wrote. */
+  /** `cli` sessions live in a child process and are gone once the run ends. */
+  kind: "model" | "cli";
+  /** Absolute path to the session JSONL the SDK wrote. Empty for a CLI reviewer. */
   file: string;
 }
 
-/** Current manifest format version. Version 4 persists stable role keys. */
-const MANIFEST_VERSION = 4;
+/** Current manifest format version. Version 5 records whether a reviewer is a model or a CLI tool. */
+const MANIFEST_VERSION = 5;
 
 export interface RunManifest {
   /** Format version, so incompatible ephemeral runs fail closed instead of resuming incorrectly. */
@@ -94,7 +96,9 @@ export function listRunHistory(cwd: string, conversationId?: string): RunHistory
     if (!RUN_ID_RE.test(name)) continue;
     const manifest = readManifest(name);
     if (!manifest || manifest.runId !== name || resolve(manifest.cwd) !== cwd) continue;
-    const files = [manifest.judge.file, ...manifest.reviewers.map((reviewer) => reviewer.file)];
+    // A CLI reviewer has nothing on disk; the run is still worth showing in history, just not
+    // resumable. Only persisted sessions decide whether a run's files survived.
+    const files = [manifest.judge.file, ...manifest.reviewers.filter((r) => r.kind === "model").map((r) => r.file)];
     if (files.some((file) => !file || !existsSync(file))) continue;
 
     // Optional history fields never decide whether the original sessions can be resumed.
@@ -128,6 +132,13 @@ export function listRunHistory(cwd: string, conversationId?: string): RunHistory
     total: selected.length,
     runs: selected.slice(0, 5),
   };
+}
+
+/** Short tool names of the CLI reviewers recorded in a saved run, in panel order. */
+export function cliToolsOfManifest(reviewers: readonly RunSessionRef[]): string[] {
+  return reviewers
+    .filter((reviewer) => reviewer.kind === "cli")
+    .map((reviewer) => reviewer.modelId.slice(CLI_PREFIX.length));
 }
 
 /** Root for all persisted runs, e.g. `/tmp/rejudge/runs`. */
@@ -173,6 +184,7 @@ function isSessionRef(x: unknown): x is RunSessionRef {
     typeof ref.roleKey === "string" &&
     typeof ref.modelId === "string" &&
     typeof ref.file === "string" &&
+    (ref.kind === "model" || ref.kind === "cli") &&
     typeof ref.level === "string" &&
     (VALID_THINKING_LEVELS as readonly string[]).includes(ref.level)
   );
