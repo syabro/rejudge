@@ -19,6 +19,8 @@ A reviewer entry may name an installed CLI agent instead of a provider model: `c
 - The judge stays a Pi model because `ask_panel` exists only inside an in-process session. A `cli/*` judge is rejected at config load with that reason.
 - Missing executables are checked once before the panel. A missing agent fails the run before any reviewer starts, naming the tool and install command.
 - A turn has a 5-minute cap. If the process dies or runs past the cap, the turn retries once on a fresh session. Any other failure fails the run.
+- A startup that stalls is retried once. An agent that exits while starting fails the run at once, because it would exit the same way again. A failure caused by a dead process carries the last lines of the agent's stderr.
+- A cancel during startup reports as cancelled, not as a failed tool.
 - A CLI reviewer's conversation lives in a child process, so the run reports as not resumable and `--resume` refuses it with that reason. Cancel sends `session/cancel`, then stops the whole process group.
 - Group kill is POSIX-only. On Windows only the adapter process stops.
 

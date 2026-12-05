@@ -5,6 +5,7 @@
 // exercised against a real child process without a model call.
 //
 // FAKE_ACP_MODE: ok (default) | permission | hang | exit | empty | noise | narration | string-id
+//                | mute | crash
 // FAKE_ACP_RECORD: file that receives one JSON line per interesting event.
 import { appendFileSync } from "node:fs";
 
@@ -54,6 +55,13 @@ function handle(message) {
 
   switch (method) {
     case "initialize":
+      // A startup that never answers, for the cancel-during-handshake case.
+      if (mode === "mute") return;
+      // An agent that explains itself on stderr and exits, like a CLI without a login.
+      if (mode === "crash") {
+        process.stderr.write("fake-acp: not logged in\n", () => setTimeout(() => process.exit(2), 50));
+        return;
+      }
       respond(id, { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "fake-acp", version: "1" } });
       if (mode === "unknown-request") {
         write({ jsonrpc: "2.0", id: 777, method: "vendor/unknown", params: {} });

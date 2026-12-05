@@ -172,6 +172,33 @@ test("opening a tool whose command is not on PATH fails with the tool named", as
   if (opened.isErr()) expect(opened.error.error).toMatch(/could not start devin over ACP/);
 });
 
+test("a cancel during startup reports as cancelled, not as a broken tool", async () => {
+  process.env.FAKE_ACP_MODE = "mute";
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+
+  const opened = await AcpReviewer.open(reviewerOptions({ signal: controller.signal }));
+
+  expect(opened.isErr()).toBe(true);
+  if (opened.isErr()) {
+    expect(opened.error.aborted).toBe(true);
+    expect(opened.error.error).toBe("cancelled");
+  }
+});
+
+test("an agent that exits while starting reports its stderr and is not retried", async () => {
+  process.env.FAKE_ACP_MODE = "crash";
+
+  const opened = await AcpReviewer.open(reviewerOptions());
+
+  expect(opened.isErr()).toBe(true);
+  if (opened.isErr()) {
+    expect(opened.error.error).toMatch(/could not start agy over ACP/);
+    expect(opened.error.error).toMatch(/not logged in/);
+    expect(opened.error.retryable).toBe(false);
+  }
+});
+
 test("a bare null line and a log line with an id do not break the turn", async () => {
   await withReviewer("noise", {}, async (reviewer) => {
     const turn = await reviewer.prompt("anything");

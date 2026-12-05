@@ -25,6 +25,9 @@ const KILL_GRACE_MS = 3 * 1000;
 /** Throttle for streamed text updates, since one event per chunk would flood the renderer. */
 const STREAM_UPDATE_MS = 200;
 
+/** How much of the agent's stderr is kept to explain a dead process. */
+const STDERR_TAIL_CHARS = 2000;
+
 /** The config-option category each agent uses for reasoning effort, whatever it calls it. */
 const THOUGHT_LEVEL_CATEGORY = "thought_level";
 
@@ -89,6 +92,11 @@ interface OpenTool {
   startedAt: number;
 }
 
+/** The last stderr the agent wrote. Shared by `open` and the reviewer it creates. */
+interface StderrTail {
+  text: string;
+}
+
 /** One streamed thinking/writing step. */
 interface OpenStream {
   name: string;
@@ -110,6 +118,7 @@ export class AcpReviewer implements LiveReviewer {
   readonly #peer: JsonRpcPeer;
   readonly #sessionId: string;
   readonly #options: AcpReviewerOptions;
+  readonly #stderr: StderrTail;
   #text = "";
   #aborted = false;
   #disposed = false;
@@ -123,11 +132,13 @@ export class AcpReviewer implements LiveReviewer {
     peer: JsonRpcPeer,
     sessionId: string,
     options: AcpReviewerOptions,
+    stderr: StderrTail,
   ) {
     this.#child = child;
     this.#peer = peer;
     this.#sessionId = sessionId;
     this.#options = options;
+    this.#stderr = stderr;
   }
 
   /**
@@ -165,9 +176,13 @@ export class AcpReviewer implements LiveReviewer {
       log: options.debugLog ? (record) => options.debugLog?.write(record) : undefined,
     });
 
-    // Drained, never displayed: an unread stderr pipe eventually blocks the agent's own writes.
+    // Always drained: an unread stderr pipe eventually blocks the agent's own writes. Only the
+    // tail is kept, because it is where a dying agent says why (a missing login, a crash).
+    const stderr: StderrTail = { text: "" };
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", () => {});
+    child.stderr?.on("data", (chunk: string) => {
+      stderr.text = (stderr.text + chunk).slice(-STDERR_TAIL_CHARS);
+    });
     child.once("exit", () => LIVE_CHILDREN.delete(child));
     // A write into an agent that already died fails the write, not the run.
     child.stdin?.on("error", () => {});
@@ -194,12 +209,18 @@ export class AcpReviewer implements LiveReviewer {
       options.signal?.throwIfAborted();
       applyEffort(peer, session.sessionId, session.configOptions, options);
 
-      reviewer = new AcpReviewer(child, peer, session.sessionId, options);
+      reviewer = new AcpReviewer(child, peer, session.sessionId, options, stderr);
       return ok(reviewer);
     } catch (error) {
       killGroup(child, "SIGKILL");
       LIVE_CHILDREN.delete(child);
-      return err(openFailure(options, error));
+
+      // The abort listener killed the agent, so the error reads as a dead process. It is the
+      // user's cancel, not a fault of the tool.
+      if (options.signal?.aborted) {
+        return err({ model: options.modelId, error: "cancelled", aborted: true });
+      }
+      return err(openFailure(options, error, stderr));
     } finally {
       options.signal?.removeEventListener("abort", abortHandshake);
     }
@@ -258,7 +279,7 @@ export class AcpReviewer implements LiveReviewer {
       const cancelled = this.#aborted || Boolean(signal?.aborted);
       const failure = cancelled
         ? { model: modelId, error: "cancelled", aborted: true }
-        : turnFailure(modelId, error);
+        : turnFailure(modelId, error, this.#stderr);
 
       endError = failure.error;
       if (failure.retryable) {
@@ -589,20 +610,29 @@ function detailOf(update: SessionUpdate): string | undefined {
   return typeof update.title === "string" && update.title !== "" ? update.title : undefined;
 }
 
-/** Whether a fresh attempt could plausibly succeed: a lost or stalled process. */
-function isRetryable(error: unknown): boolean {
-  return error instanceof RpcTimeoutError || error instanceof RpcClosedError;
+/**
+ * The failure text, with the agent's last stderr lines when its process died. Best effort: the
+ * exit can be seen before the last stderr chunk is read.
+ */
+function describe(cause: unknown, stderr: StderrTail): string {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  const tail = stderr.text.trim();
+  if (!(cause instanceof RpcClosedError) || tail === "") return message;
+
+  return `${message} — stderr: ${tail}`;
 }
 
-/** A failed handshake, classified so a dead process or a stuck startup can be retried. */
-function openFailure(options: AcpReviewerOptions, cause: unknown): AgentFailure {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  const reason = `could not start ${options.tool} over ACP: ${message}`;
-  return { model: options.modelId, error: reason, aborted: false, retryable: isRetryable(cause) };
+/**
+ * A failed handshake. Only a stuck startup is worth a second attempt: an agent that exits while
+ * starting (a missing login, a broken install) exits the same way again.
+ */
+function openFailure(options: AcpReviewerOptions, cause: unknown, stderr: StderrTail): AgentFailure {
+  const reason = `could not start ${options.tool} over ACP: ${describe(cause, stderr)}`;
+  return { model: options.modelId, error: reason, aborted: false, retryable: cause instanceof RpcTimeoutError };
 }
 
-/** A failed turn, classified the same way. */
-function turnFailure(modelId: string, cause: unknown): AgentFailure {
-  const message = cause instanceof Error ? cause.message : String(cause);
-  return { model: modelId, error: message, aborted: false, retryable: isRetryable(cause) };
+/** A failed turn. A lost or stalled process is worth one fresh attempt. */
+function turnFailure(modelId: string, cause: unknown, stderr: StderrTail): AgentFailure {
+  const retryable = cause instanceof RpcTimeoutError || cause instanceof RpcClosedError;
+  return { model: modelId, error: describe(cause, stderr), aborted: false, retryable };
 }
