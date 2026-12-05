@@ -34,14 +34,16 @@ export interface RunSessionRef {
   modelId: string;
   /** Reasoning level the session ran at — re-applied on resume (CFG-030). */
   level: ThinkingLevel;
-  /** `cli` sessions live in a child process and are gone once the run ends. */
+  /** A `cli` session lives in the agent's own store and is loaded again by `sessionId`. */
   kind: "model" | "cli";
   /** Absolute path to the session JSONL the SDK wrote. Empty for a CLI reviewer. */
   file: string;
+  /** The agent's ACP session ID. Present for a CLI reviewer only. */
+  sessionId?: string;
 }
 
-/** Current manifest format version. Version 5 records whether a reviewer is a model or a CLI tool. */
-const MANIFEST_VERSION = 5;
+/** Current manifest format version. Version 6 adds the ACP session ID of each CLI reviewer. */
+const MANIFEST_VERSION = 6;
 
 export interface RunManifest {
   /** Format version, so incompatible ephemeral runs fail closed instead of resuming incorrectly. */
@@ -96,8 +98,7 @@ export function listRunHistory(cwd: string, conversationId?: string): RunHistory
     if (!RUN_ID_RE.test(name)) continue;
     const manifest = readManifest(name);
     if (!manifest || manifest.runId !== name || resolve(manifest.cwd) !== cwd) continue;
-    // A CLI reviewer has nothing on disk; the run is still worth showing in history, just not
-    // resumable. Only persisted sessions decide whether a run's files survived.
+    // A CLI reviewer has nothing on disk; only persisted sessions decide whether a run's files survived.
     const files = [manifest.judge.file, ...manifest.reviewers.filter((r) => r.kind === "model").map((r) => r.file)];
     if (files.some((file) => !file || !existsSync(file))) continue;
 
@@ -186,7 +187,7 @@ function isSessionRef(x: unknown): x is RunSessionRef {
     typeof ref.roleKey === "string" &&
     typeof ref.modelId === "string" &&
     typeof ref.file === "string" &&
-    (ref.kind === "model" || ref.kind === "cli") &&
+    (ref.kind === "model" || (ref.kind === "cli" && typeof ref.sessionId === "string" && ref.sessionId !== "")) &&
     typeof ref.level === "string" &&
     (VALID_THINKING_LEVELS as readonly string[]).includes(ref.level)
   );

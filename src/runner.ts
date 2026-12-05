@@ -622,7 +622,7 @@ async function runAcpAgent(
     const reviewer = opened.value;
     const turn = await reviewer.prompt(prompt, options.signal);
     if (turn.isOk()) {
-      return ok({ roleKey, modelId: spec.id, text: turn.value, reviewer });
+      return ok({ roleKey, modelId: spec.id, text: turn.value, sessionId: reviewer.sessionId, reviewer });
     }
 
     await reviewer.dispose();

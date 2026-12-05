@@ -184,11 +184,6 @@ export function cliTools(reviewers: readonly ModelSpec[]): AcpTool[] {
   return [...new Set(reviewers.flatMap((reviewer) => (reviewer.kind === "cli" ? [reviewer.tool] : [])))];
 }
 
-/** True when every reviewer of this panel can be reopened later, so none of them is a CLI tool. */
-export function isPanelResumable(reviewers: readonly ModelSpec[]): boolean {
-  return reviewers.every((reviewer) => reviewer.kind === "model");
-}
-
 /**
  * Split a `provider/model@level` config string into a {@link ModelSpec}.
  *
@@ -198,7 +193,7 @@ export function isPanelResumable(reviewers: readonly ModelSpec[]): boolean {
  * shape is also checked here as a cheap fail-fast (a typo fails at config-load, not deep inside
  * `resolveModel`, which stays as defense-in-depth). `field` names the offending entry in errors.
  */
-function parseModelSpec(raw: string, field: string): ModelSpec {
+export function parseModelSpec(raw: string, field: string): ModelSpec {
   const at = raw.lastIndexOf("@");
   if (at === -1) {
     throw new Error(

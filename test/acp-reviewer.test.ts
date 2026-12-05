@@ -303,3 +303,53 @@ test("an agent request with a string id is answered too", async () => {
   // -32601 is JSON-RPC's own "method not found", an external protocol constant, not ours.
   expect(message?.error?.code).toBe(-32601);
 });
+
+// PNL-093: a later process loads the saved session instead of opening a new one.
+for (const mode of ["ok", "load-trailing"]) {
+  test(`a loaded session answers its own turn, not the replay (${mode})`, async () => {
+    const record = await withReviewer(mode, { resumeSessionId: "saved-1" }, async (reviewer, events) => {
+      expect(reviewer.sessionId).toBe("saved-1");
+      // Any trailing replay has arrived by the time the first turn starts.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(events).toEqual([]);
+
+      const turn = await reviewer.prompt("what did I say before?");
+      expect(turn.isOk()).toBe(true);
+      if (turn.isOk()) expect(turn.value).toBe("answer from the fake agent");
+      expect(events.some((event) => event.kind === "activity" && event.detail === "Old step")).toBe(false);
+    });
+
+    const recorded = recordedEvents(record);
+    expect(recorded.filter((entry) => entry.event === "load")).toEqual([
+      { event: "load", params: { sessionId: "saved-1", cwd: process.cwd(), mcpServers: [] } },
+    ]);
+    expect(recorded.find((entry) => entry.event === "prompt")?.sessionId).toBe("saved-1");
+    // The saved session keeps its model and level, and the recorded ones are applied again.
+    expect(recorded.filter((entry) => entry.event === "config")).toHaveLength(1);
+  });
+}
+
+test("a saved session the agent no longer has fails the load with the tool named", async () => {
+  process.env.FAKE_ACP_MODE = "load-missing";
+
+  const opened = await AcpReviewer.open(reviewerOptions({ resumeSessionId: "gone" }));
+
+  expect(opened.isErr()).toBe(true);
+  if (opened.isErr()) {
+    expect(opened.error.error).toMatch(/could not load the saved agy session over ACP/);
+    expect(opened.error.error).toMatch(/session gone not found/);
+    expect(opened.error.retryable).toBe(false);
+  }
+});
+
+test("an agent that cannot load sessions fails the resume instead of opening a new one", async () => {
+  const record = recordFile();
+  process.env.FAKE_ACP_MODE = "no-load";
+  process.env.FAKE_ACP_RECORD = record;
+
+  const opened = await AcpReviewer.open(reviewerOptions({ resumeSessionId: "saved-1" }));
+
+  expect(opened.isErr()).toBe(true);
+  if (opened.isErr()) expect(opened.error.error).toMatch(/agy.*does not support loading a saved session/);
+  expect(recordedEvents(record).filter((entry) => entry.event === "load")).toEqual([]);
+});

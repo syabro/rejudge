@@ -29,7 +29,7 @@ The review answer goes to stdout. In a terminal it is rendered as width-aware Ma
 
 Reviews are read-only by default. Reviewers get `read`/`grep`/`find`/`ls` plus read-only review tools; the judge gets only `ask_panel`. `--unsafe` and `--full` opt reviewers into editing and shell access.
 
-A CLI reviewer (`cli/claude`, `cli/agy`, `cli/devin`) is outside that limit. It keeps its own tools, including editing and shell, with or without `--unsafe`. Such a run announces itself as `mixed` and names the CLI reviewers. Its final line reports the run ID as not resumable, and `--resume` refuses that ID with the reason.
+A CLI reviewer (`cli/claude`, `cli/agy`, `cli/devin`) is outside that limit. It keeps its own tools, including editing and shell, with or without `--unsafe`. Such a run announces itself as `mixed` and names the CLI reviewers. `--resume` loads each CLI reviewer's saved session, and a session the agent can no longer load fails the resume with the reviewer named.
 
 Config resolves from the nearest `.rejudge/config.json` from `<cwd>` up through its parent folders, then `~/.config/rejudge/config.json` (XDG-aware). See `config.md`. Provider credentials stay in environment variables such as `OPENCODE_API_KEY` or Pi's stored authentication; the CLI does not store them.
 

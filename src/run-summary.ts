@@ -29,15 +29,11 @@ export interface RunSummarySurface {
   surface: "cli" | "pi";
 }
 
-/** The final line naming the run id, and whether the run can be continued. */
+/** The final line naming the run id and how to continue it. */
 export function savedRunLine(
-  result: Pick<ReviewSuccess, "runId" | "resumable">,
+  result: Pick<ReviewSuccess, "runId">,
   where: RunSummarySurface,
 ): string {
-  if (!result.resumable) {
-    return `run saved as ${result.runId} — not resumable: the panel used CLI reviewers, whose sessions end with this process`;
-  }
-
   return where.surface === "pi" ? piLine(result.runId, where.resumed) : cliLine(result.runId, where.resumed);
 }
 

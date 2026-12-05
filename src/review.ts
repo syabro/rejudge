@@ -2,8 +2,9 @@ import { err, ok, type Result } from "neverthrow";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { SessionManager, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { AcpReviewer } from "./acp/reviewer.ts";
 import { missingAcpToolMessage, missingAcpTools, type MissingAcpTool } from "./acp/agents.ts";
-import { cliTools, isPanelResumable, type ModelSpec, type ModelSpecModel, type RejudgeConfig } from "./config.ts";
+import { cliTools, parseModelSpec, type ModelSpec, type ModelSpecCli, type ModelSpecModel, type RejudgeConfig } from "./config.ts";
 import { runPanel } from "./panel.ts";
 import { runJudge } from "./judge.ts";
 import { runJudgeStage } from "./judge-stage.ts";
@@ -16,7 +17,7 @@ import {
   type AgentResult,
 } from "./runner.ts";
 import { JUDGE_ROLE_KEY, panelRoleKey, type ActivitySink, type RunStatus } from "./events.ts";
-import { createDebugLog } from "./debug-log.ts";
+import { createDebugLog, type DebugLog } from "./debug-log.ts";
 import {
   gcExpired,
   newRunId,
@@ -24,6 +25,7 @@ import {
   runDir,
   writeManifest,
   type RunManifest,
+  type RunSessionRef,
 } from "./run-store.ts";
 
 /**
@@ -46,8 +48,6 @@ export interface ReviewSuccess {
   answer: string;
   /** The id of this run — pass it back as {@link ReviewOptions.resumeRunId} to follow up. */
   runId: string;
-  /** False when the panel used CLI reviewers, whose live processes cannot be reopened later. */
-  resumable: boolean;
 }
 
 /** All-or-nothing review outcome. There is no partial/degraded path. */
@@ -192,7 +192,7 @@ async function freshRun(
 
     // Run complete → write the manifest (the commit marker) so this run is resumable.
     writeManifest({
-      version: 5,
+      version: 6,
       runId,
       cwd,
       createdAt: new Date().toISOString(),
@@ -205,9 +205,10 @@ async function freshRun(
         roleKey: panel.value[index].roleKey,
         modelId: model.id,
         level: model.level,
-        // A CLI reviewer keeps nothing on disk — resuming it would need its own session store.
         kind: model.kind,
+        // A CLI reviewer keeps nothing on disk; the agent holds the session and this ID loads it again.
         file: reviewerManagers[index]?.getSessionFile() ?? "",
+        sessionId: panel.value[index].sessionId,
       })),
       judge: {
         roleKey: JUDGE_ROLE_KEY,
@@ -217,7 +218,7 @@ async function freshRun(
         file: judgeManager.getSessionFile() ?? "",
       },
     });
-    return ok({ answer: judge.value, runId, resumable: isPanelResumable(config.reviewers) });
+    return ok({ answer: judge.value, runId });
   } finally {
     // The reviewer sessions stay alive through the judge step (ask_panel) and are disposed here.
     // Disposal is memory-only — the persisted JSONL on disk survives for a later resume.
@@ -270,21 +271,27 @@ async function resumeRun(
   if (resolve(manifest.cwd) !== cwd) {
     return err(resumeFailure(runId, `run belongs to a different project (${manifest.cwd})`));
   }
-  // A CLI reviewer has no session on disk to reopen in a later process. Say so plainly instead
-  // of failing deeper with a misleading "files missing".
-  const cliReviewers = manifest.reviewers.filter((reviewer) => reviewer.kind === "cli");
-  if (cliReviewers.length > 0) {
-    return err(
-      resumeFailure(
-        runId,
-        `this run used CLI reviewers (${cliReviewers.map((r) => r.modelId).join(", ")}), which cannot be resumed in a new process`,
-      ),
-    );
+  const specs = manifest.reviewers.map(specOfRef);
+  const unreadable = specs.findIndex((spec) => spec instanceof Error);
+  if (unreadable >= 0) {
+    return err(resumeFailure(runId, `reviewer ${manifest.reviewers[unreadable].modelId} cannot be reopened: ${(specs[unreadable] as Error).message}`));
   }
 
-  // Every session file must still exist — SessionManager.open on a missing file silently creates
-  // an EMPTY session, which would answer with no context. Fail loudly instead.
-  const files = [manifest.judge.file, ...manifest.reviewers.map((reviewer) => reviewer.file)];
+  // A CLI reviewer that cannot start fails the resume before any session is reopened.
+  const reviewerSpecs = specs as ModelSpec[];
+  const missing = missingAcpTools(cliTools(reviewerSpecs));
+  if (missing.length > 0) {
+    const failure = reportMissingCliTools(reviewerSpecs, missing, sink);
+    return err(resumeFailure(runId, failure.error));
+  }
+
+  // Every Pi session file must still exist — SessionManager.open on a missing file silently creates
+  // an EMPTY session, which would answer with no context. Fail loudly instead. A CLI reviewer
+  // keeps its session in the agent's own store, which the load below checks.
+  const files = [
+    manifest.judge.file,
+    ...manifest.reviewers.filter((reviewer) => reviewer.kind === "model").map((reviewer) => reviewer.file),
+  ];
   if (files.some((f) => !f || !existsSync(f))) {
     return err(resumeFailure(runId, "session files missing (expired or partially cleaned)"));
   }
@@ -295,7 +302,20 @@ async function resumeRun(
   // same tool policy the run used; resume never widens it.
   const panel: AgentResult[] = [];
   try {
-    for (const ref of manifest.reviewers) {
+    for (const [index, ref] of manifest.reviewers.entries()) {
+      const spec = reviewerSpecs[index];
+      if (spec.kind === "cli") {
+        const opened = await openSavedCliReviewer(spec, ref, manifest.fullTools, cwd, options, debugLog);
+        if (opened.isErr()) {
+          await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
+          const { error, aborted } = opened.error;
+          return err({ ...resumeFailure(runId, `could not reopen reviewer ${ref.modelId}: ${error}`), aborted });
+        }
+
+        panel.push(opened.value);
+        continue;
+      }
+
       const session = await createInnerAgentSession(ref.modelId, {
         cwd,
         role: "reviewer",
@@ -368,8 +388,57 @@ async function resumeRun(
     // Keep the original question and conversation: a follow-up must not relabel old context.
     // The atomic manifest write also refreshes the directory mtime used for cleanup eligibility.
     writeManifest({ ...manifest, lastRequestAt: new Date().toISOString() });
-    return ok({ answer: judge.value, runId, resumable: true });
+    return ok({ answer: judge.value, runId });
   } finally {
     await Promise.all(panel.map((reviewer) => reviewer.reviewer.dispose()));
   }
+}
+
+/** The spec a saved reviewer ran on, or the reason its id no longer reads as one. */
+function specOfRef(ref: RunSessionRef): ModelSpec | Error {
+  try {
+    const spec = parseModelSpec(`${ref.modelId}@${ref.level}`, `reviewer ${ref.roleKey}`);
+    if (spec.kind !== ref.kind) {
+      return new Error(`the manifest says kind "${ref.kind}" but the id is a ${spec.kind} id`);
+    }
+
+    return spec;
+  } catch (e) {
+    return e instanceof Error ? e : new Error(String(e));
+  }
+}
+
+/**
+ * Start a CLI reviewer's agent again and load its saved session. The turn is not prompted: the
+ * judge re-queries it through `ask_panel`. A session the agent no longer has fails the resume;
+ * a fresh session would answer without the conversation it is asked about.
+ */
+async function openSavedCliReviewer(
+  spec: ModelSpecCli,
+  ref: RunSessionRef,
+  fullTools: boolean,
+  cwd: string,
+  options: ReviewOptions,
+  debugLog: DebugLog | undefined,
+): Promise<Result<AgentResult, AgentFailure>> {
+  if (options.signal?.aborted) {
+    return err({ model: ref.modelId, error: "cancelled before the session was loaded", aborted: true });
+  }
+
+  const opened = await AcpReviewer.open({
+    tool: spec.tool,
+    model: spec.model,
+    cwd,
+    roleKey: ref.roleKey,
+    modelId: ref.modelId,
+    level: ref.level,
+    activitySink: options.activitySink,
+    debugLog,
+    fullTools,
+    signal: options.signal,
+    resumeSessionId: ref.sessionId,
+  });
+  if (opened.isErr()) return err(opened.error);
+
+  return ok({ roleKey: ref.roleKey, modelId: ref.modelId, text: "", reviewer: opened.value });
 }

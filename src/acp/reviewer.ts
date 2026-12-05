@@ -75,6 +75,8 @@ export interface AcpReviewerOptions {
   idleTimeoutMs?: number;
   /** Ceiling on one whole turn. Defaults to {@link TURN_LIMIT_MS}. */
   turnLimitMs?: number;
+  /** Load this saved ACP session instead of opening a new one, to continue an earlier run. */
+  resumeSessionId?: string;
   /** The run opted into full tools, so a standing permission grant is what it asked for. */
   fullTools?: boolean;
   /** Cancels a turn and the startup handshake, so an aborted run stops starting agents. */
@@ -141,6 +143,8 @@ export class AcpReviewer implements LiveReviewer {
   #text = "";
   #aborted = false;
   #disposed = false;
+  /** True only while a turn runs, so a session replay that trails the load is never an answer. */
+  #inTurn = false;
   #openTool: OpenTool | undefined;
   #stream: OpenStream | undefined;
   /** Pending grace timer between `session/cancel` and the kill. */
@@ -158,6 +162,11 @@ export class AcpReviewer implements LiveReviewer {
     this.#sessionId = sessionId;
     this.#options = options;
     this.#stderr = stderr;
+  }
+
+  /** The agent's ID for this conversation, which a later process passes to `resumeSessionId`. */
+  get sessionId(): string {
+    return this.#sessionId;
   }
 
   /**
@@ -186,6 +195,14 @@ export class AcpReviewer implements LiveReviewer {
       onNotification: (method, params) => {
         if (reviewer) {
           reviewer.#onNotification(method, params);
+          return;
+        }
+
+        // A load replays the whole saved conversation before it answers, and a long one must not
+        // run into the handshake deadline while the agent is still sending it. The replay itself
+        // is dropped: it is neither progress nor the answer. A fresh start keeps its fixed deadline.
+        if (options.resumeSessionId !== undefined && method === "session/update") {
+          peer.restartDeadlines();
         }
       },
       onRequest: (method, params) => {
@@ -207,7 +224,7 @@ export class AcpReviewer implements LiveReviewer {
     child.stdin?.on("error", () => {});
 
     try {
-      await peer.request(
+      const agent = await peer.request<{ agentCapabilities?: { loadSession?: unknown } }>(
         "initialize",
         {
           protocolVersion: PROTOCOL_VERSION,
@@ -216,22 +233,33 @@ export class AcpReviewer implements LiveReviewer {
         HANDSHAKE_TIMEOUT_MS,
       );
 
+      const saved = options.resumeSessionId;
+      if (saved !== undefined && agent?.agentCapabilities?.loadSession !== true) {
+        throw new Error("the agent does not support loading a saved session");
+      }
+
       const session = await peer.request<{ sessionId?: unknown; configOptions?: ConfigOption[] }>(
-        "session/new",
-        { cwd: options.cwd, mcpServers: [] },
+        saved === undefined ? "session/new" : "session/load",
+        saved === undefined
+          ? { cwd: options.cwd, mcpServers: [] }
+          : { sessionId: saved, cwd: options.cwd, mcpServers: [] },
         HANDSHAKE_TIMEOUT_MS,
       );
-      if (typeof session.sessionId !== "string" || session.sessionId === "") {
+
+      // A load answers without an id; the conversation keeps the one that was asked for.
+      const sessionId = saved ?? session?.sessionId;
+      if (typeof sessionId !== "string" || sessionId === "") {
         throw new Error("agent returned no session id");
       }
 
       options.signal?.throwIfAborted();
       // Model first: an agent may offer different effort levels per model.
-      const configOptions = await applyModel(peer, session.sessionId, session.configOptions, options);
+      const configOptions = await applyModel(peer, sessionId, session?.configOptions, options);
       // Awaited so the first prompt cannot overtake the level it is supposed to run at.
-      await applyEffort(peer, session.sessionId, configOptions, options);
+      await applyEffort(peer, sessionId, configOptions, options);
 
-      reviewer = new AcpReviewer(child, peer, session.sessionId, options, stderr);
+      options.signal?.throwIfAborted();
+      reviewer = new AcpReviewer(child, peer, sessionId, options, stderr);
       return ok(reviewer);
     } catch (error) {
       killGroup(child, "SIGKILL");
@@ -291,6 +319,7 @@ export class AcpReviewer implements LiveReviewer {
     };
 
     this.#text = "";
+    this.#inTurn = true;
     sink?.({ kind: "model_start", t: startedAt, roleKey, model: modelId, role: "reviewer" });
     signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -332,6 +361,7 @@ export class AcpReviewer implements LiveReviewer {
       }
       return err(failure);
     } finally {
+      this.#inTurn = false;
       clearTimeout(limitTimer);
       signal?.removeEventListener("abort", onAbort);
       this.#clearCancelTimer();
@@ -401,7 +431,7 @@ export class AcpReviewer implements LiveReviewer {
 
   /** Map one `session/update` notification onto the progress row and the turn's answer text. */
   #onNotification(method: string, params: unknown): void {
-    if (method !== "session/update") return;
+    if (method !== "session/update" || !this.#inTurn) return;
     const update = (params as { update?: SessionUpdate } | undefined)?.update;
     if (!update) return;
 
@@ -739,6 +769,12 @@ function withStderr(message: string, stderr: StderrTail): string {
  * starting (a missing login, a broken install) exits the same way again.
  */
 function openFailure(options: AcpReviewerOptions, cause: unknown, stderr: StderrTail): AgentFailure {
+  // A saved session the agent no longer has would answer the same way again, so a load is not retried.
+  if (options.resumeSessionId !== undefined) {
+    const reason = `could not load the saved ${options.tool} session over ACP: ${describe(cause, stderr)}`;
+    return { model: options.modelId, error: reason, aborted: false, retryable: false };
+  }
+
   const reason = `could not start ${options.tool} over ACP: ${describe(cause, stderr)}`;
   return { model: options.modelId, error: reason, aborted: false, retryable: cause instanceof RpcTimeoutError };
 }

@@ -41,6 +41,8 @@ export interface AgentResult {
   modelId: string;
   /** The agent's finished answer text. */
   text: string;
+  /** A CLI reviewer's ACP session ID, which the run manifest keeps so a later process can load it. */
+  sessionId?: string;
   /** The live conversation, kept open for a follow-up; the caller disposes it. */
   reviewer: LiveReviewer;
 }

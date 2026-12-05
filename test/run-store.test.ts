@@ -22,7 +22,7 @@ test("newRunId is sortable (timestamp first) and filename-safe", () => {
 test("writeManifest then readManifest round-trips", () => {
   const runId = newRunId();
   const manifest: RunManifest = {
-    version: 5,
+    version: 6,
     runId,
     cwd: "/some/project",
     createdAt: new Date(0).toISOString(),
@@ -41,13 +41,36 @@ test("writeManifest then readManifest round-trips", () => {
   }
 });
 
+test("a CLI reviewer round-trips with its session ID and is rejected without one", () => {
+  const cli = { roleKey: "panel-1", modelId: "cli/agy", level: "high", kind: "cli", file: "", sessionId: "saved-1" } as const;
+  const manifest = (reviewer: object) => ({
+    version: 6,
+    cwd: "/some/project",
+    createdAt: new Date(0).toISOString(),
+    fullTools: false,
+    reviewers: [reviewer],
+    judge: { roleKey: "judge", modelId: "prov/judge", level: "medium", kind: "model", file: "/runs/judge.jsonl" },
+  });
+
+  for (const [reviewer, readable] of [[cli, true], [{ ...cli, sessionId: undefined }, false], [{ ...cli, sessionId: "" }, false]] as const) {
+    const runId = newRunId();
+    mkdirSync(runDir(runId), { recursive: true });
+    try {
+      writeFileSync(join(runDir(runId), "manifest.json"), JSON.stringify({ ...manifest(reviewer), runId }));
+      expect(readManifest(runId) !== undefined).toBe(readable);
+    } finally {
+      rmSync(runDir(runId), { recursive: true, force: true });
+    }
+  }
+});
+
 test("readManifest returns undefined for an unknown run", () => {
   expect(readManifest("2020-01-01T00-00-00-000Z-nope11")).toBeUndefined();
 });
 
 test("readManifest rejects legacy or invalid role-key routing", () => {
   const valid = {
-    version: 5,
+    version: 6,
     cwd: "/some/project",
     createdAt: new Date(0).toISOString(),
     fullTools: false,

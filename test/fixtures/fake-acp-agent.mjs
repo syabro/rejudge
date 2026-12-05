@@ -5,7 +5,7 @@
 // exercised against a real child process without a model call.
 //
 // FAKE_ACP_MODE: ok (default) | permission | hang | exit | empty | noise | narration | string-id
-//                | mute | crash | steps
+//                | mute | crash | steps | no-load | load-missing | load-trailing
 // FAKE_ACP_RECORD: file that receives one JSON line per interesting event.
 import { appendFileSync } from "node:fs";
 
@@ -21,6 +21,23 @@ const write = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const note = (entry) => {
   if (record) appendFileSync(record, `${JSON.stringify(entry)}\n`);
 };
+const configOptions = [
+  {
+    id: "model",
+    category: "model",
+    type: "select",
+    currentValue: "small",
+    options: [{ value: "small" }, { value: "big" }],
+  },
+  {
+    id: "effort",
+    category: "thought_level",
+    type: "select",
+    currentValue: "medium",
+    options: [{ value: "low" }, { value: "high" }, { value: "xhigh" }],
+  },
+];
+const update = (u) => ({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
 const respond = (id, result) => write({ jsonrpc: "2.0", id, result });
 
 // Real agents log their own lines to stdout; the client must skip them, not fail.
@@ -62,7 +79,11 @@ function handle(message) {
         process.stderr.write("fake-acp: not logged in\n", () => setTimeout(() => process.exit(2), 50));
         return;
       }
-      respond(id, { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "fake-acp", version: "1" } });
+      respond(id, {
+        protocolVersion: 1,
+        agentCapabilities: mode === "no-load" ? {} : { loadSession: true },
+        agentInfo: { name: "fake-acp", version: "1" },
+      });
       if (mode === "unknown-request") {
         write({ jsonrpc: "2.0", id: 777, method: "vendor/unknown", params: {} });
       }
@@ -71,25 +92,22 @@ function handle(message) {
       }
       return;
     case "session/new":
-      respond(id, {
-        sessionId,
-        configOptions: [
-          {
-            id: "model",
-            category: "model",
-            type: "select",
-            currentValue: "small",
-            options: [{ value: "small" }, { value: "big" }],
-          },
-          {
-            id: "effort",
-            category: "thought_level",
-            type: "select",
-            currentValue: "medium",
-            options: [{ value: "low" }, { value: "high" }, { value: "xhigh" }],
-          },
-        ],
-      });
+      respond(id, { sessionId, configOptions });
+      return;
+    case "session/load":
+      note({ event: "load", params });
+      if (mode === "load-missing") {
+        write({ jsonrpc: "2.0", id, error: { code: -32002, message: `session ${params?.sessionId} not found` } });
+        return;
+      }
+      // A real agent replays the saved conversation before it answers the load. The old answer
+      // must never become the answer of a later turn.
+      write(update({ sessionUpdate: "tool_call", toolCallId: "old-call", title: "Old step", kind: "read", status: "pending" }));
+      write(update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD ANSWER" } }));
+      respond(id, { configOptions });
+      if (mode === "load-trailing") {
+        write(update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "TRAILING REPLAY" } }));
+      }
       return;
     case "session/set_config_option":
       note({ event: "config", params });

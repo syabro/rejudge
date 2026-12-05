@@ -1,6 +1,7 @@
 import { test, expect } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { runReview } from "../src/review.ts";
 import type { RejudgeConfig } from "../src/config.ts";
@@ -27,7 +28,7 @@ test("resuming an unknown run fails with a resume error", async () => {
 test("resuming a run from a different cwd is refused", async () => {
   const runId = newRunId();
   writeManifest({
-    version: 5,
+    version: 6,
     runId,
     cwd: "/totally/different/project",
     createdAt: new Date(0).toISOString(),
@@ -50,7 +51,7 @@ test("resuming a run from a different cwd is refused", async () => {
 test("resuming a run whose session files are gone fails with a resume error", async () => {
   const runId = newRunId();
   writeManifest({
-    version: 5,
+    version: 6,
     runId,
     cwd: process.cwd(),
     createdAt: new Date(0).toISOString(),
@@ -186,28 +187,88 @@ integrationTest("a resumed duplicate-model run re-queries only the persisted pan
   }
 }, 300_000);
 
-// PNL-092: a CLI reviewer's conversation lives in a child process, so the run cannot be resumed
-// in a later process. The refusal must say that instead of "session files missing".
-test("resuming a run that used CLI reviewers is refused with the reason", async () => {
+// PNL-093: a CLI reviewer is loaded again from its saved ACP session. A shim named like the tool
+// starts the scripted agent, so the real resume path runs against a real child process.
+function withFakeAgy<T>(mode: string, body: (record: string) => Promise<T>): Promise<T> {
+  const bin = mkdtempSync(join(tmpdir(), "rejudge-agy-"));
+  const record = join(bin, "record.jsonl");
+  const fixture = fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url));
+  writeFileSync(record, "");
+  writeFileSync(join(bin, "agy"), `#!/bin/sh\nexec "${process.execPath}" "${fixture}"\n`, { mode: 0o755 });
+
+  const previous = { path: process.env.PATH, mode: process.env.FAKE_ACP_MODE, record: process.env.FAKE_ACP_RECORD };
+  process.env.PATH = `${bin}${delimiter}${process.env.PATH ?? ""}`;
+  process.env.FAKE_ACP_MODE = mode;
+  process.env.FAKE_ACP_RECORD = record;
+
+  const restore = (name: string, value: string | undefined): void => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
+  return body(record).finally(() => {
+    restore("PATH", previous.path);
+    restore("FAKE_ACP_MODE", previous.mode);
+    restore("FAKE_ACP_RECORD", previous.record);
+    rmSync(bin, { recursive: true, force: true });
+  });
+}
+
+function saveCliRun(): { runId: string; judgeFile: string } {
   const runId = newRunId();
+  const judgeFile = join(runDir(runId), "judge.jsonl");
+  mkdirSync(runDir(runId), { recursive: true });
+  writeFileSync(judgeFile, "");
   writeManifest({
-    version: 5,
+    version: 6,
     runId,
     cwd: process.cwd(),
     createdAt: new Date(0).toISOString(),
     fullTools: false,
-    reviewers: [{ roleKey: "panel-1", modelId: "cli/agy", level: "high", kind: "cli", file: "" }],
-    judge: { roleKey: "judge", modelId: STUB, level: "minimal", kind: "model", file: `${runDir(runId)}/judge.jsonl` },
+    reviewers: [{ roleKey: "panel-1", modelId: "cli/agy", level: "high", kind: "cli", file: "", sessionId: "saved-1" }],
+    judge: { roleKey: "judge", modelId: STUB, level: "minimal", kind: "model", file: judgeFile },
   });
+  return { runId, judgeFile };
+}
+
+test("resuming a run whose CLI session the agent cannot load fails naming the reviewer", async () => {
+  const { runId } = saveCliRun();
+  try {
+    await withFakeAgy("load-missing", async (record) => {
+      const result = await runReview(GOOD, "follow up", { resumeRunId: runId, cwd: process.cwd() });
+
+      expect(result.isErr()).toBe(true);
+      if (result.isErr()) {
+        expect(result.error.stage).toBe("resume");
+        expect(result.error.error).toMatch(/cli\/agy/);
+        expect(result.error.error).toMatch(/could not load the saved agy session/);
+      }
+
+      // The agent was asked for the saved session and no new one was opened in its place.
+      const events = readFileSync(record, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      expect(events.find((entry) => entry.event === "load")?.params.sessionId).toBe("saved-1");
+    });
+  } finally {
+    rmSync(runDir(runId), { recursive: true, force: true });
+  }
+});
+
+test("resuming a run whose CLI tool is gone from PATH fails before loading anything", async () => {
+  const { runId } = saveCliRun();
+  const previousPath = process.env.PATH;
+  const emptyPath = mkdtempSync(join(tmpdir(), "rejudge-empty-path-"));
+  process.env.PATH = emptyPath;
   try {
     const result = await runReview(GOOD, "follow up", { resumeRunId: runId, cwd: process.cwd() });
+
     expect(result.isErr()).toBe(true);
     if (result.isErr()) {
       expect(result.error.stage).toBe("resume");
-      expect(result.error.error).toMatch(/cli\/agy/);
-      expect(result.error.error).toMatch(/cannot be resumed/i);
+      expect(result.error.error).toMatch(/cli\/agy needs "agy"/);
     }
   } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    rmSync(emptyPath, { recursive: true, force: true });
     rmSync(runDir(runId), { recursive: true, force: true });
   }
 });

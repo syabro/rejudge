@@ -19,7 +19,7 @@ Before creating a new review, agents call with `history: true`. A known run ID f
 
 History returns JSON with up to five saved runs, ordered by last successful request, with total counts and bounded question previews. Missing conversation ID and no conversation matches produce distinct explanations and a fallback to this directory's recent runs. Lookup never automatically resumes a run. See [judge.md](judge.md) for the complete history result and retention rules.
 
-For reviews, a missing or invalid config is a tool error; history remains available. Pressing Esc returns the model-visible result `Rejudge cancelled by user.`; it is not reported as a broken review. A panel or judge failure still returns a non-fabricated result naming the stage, model, and reason. Reviewers are read-only by default; the judge has only `ask_panel`. A CLI reviewer from the config keeps its own tools instead. A run that used one cannot be resumed, and `resumeRunId` for it returns a resume failure with that reason. See `tools.md`.
+For reviews, a missing or invalid config is a tool error; history remains available. Pressing Esc returns the model-visible result `Rejudge cancelled by user.`; it is not reported as a broken review. A panel or judge failure still returns a non-fabricated result naming the stage, model, and reason. Reviewers are read-only by default; the judge has only `ask_panel`. A CLI reviewer from the config keeps its own tools instead. `resumeRunId` loads its saved session, and a session the agent can no longer load returns a resume failure naming the reviewer. See `tools.md`.
 
 ## Trust boundary
 

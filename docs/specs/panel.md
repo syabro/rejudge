@@ -23,7 +23,7 @@ A reviewer entry may name an installed CLI agent instead of a provider model: `c
 - A whole turn has a 20-minute ceiling, however busy the agent is, so an agent stuck in a tool loop cannot hold an unattended run forever. A turn that hits the ceiling fails the run without a retry.
 - A startup that stalls is retried once. An agent that exits while starting fails the run at once, because it would exit the same way again. A failure caused by a dead process carries the last lines of the agent's stderr.
 - A cancel during startup reports as cancelled, not as a failed tool.
-- A CLI reviewer's conversation lives in a child process, so the run reports as not resumable and `--resume` refuses it with that reason. Cancel sends `session/cancel`, then stops the whole process group.
+- A run with CLI reviewers resumes like any other. The manifest keeps each CLI reviewer's ACP session ID, and `--resume` starts the agent again and loads that session, so the reviewer answers from its earlier conversation. The agent keeps the session in its own store, which can expire sooner than the run. A session the agent can no longer load fails the resume with the reviewer named, and no new session replaces it. Cancel sends `session/cancel`, then stops the whole process group.
 - Group kill is POSIX-only. On Windows only the adapter process stops.
 
 ## Panel fan-out
@@ -267,10 +267,10 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   - One ACP client drives all three tools. Reviewer conversations answer follow-ups in the same session, so `ask_panel` reaches a CLI reviewer unchanged.
   - Tool steps, streamed thinking and writing, and answer text arrive as normal panel progress rows. `@level` is forwarded to the agent's thinking level when advertised.
   - Missing executables fail the run before the panel starts, naming the tool and install command. Lost or stalled turns retry once.
-  - Manifests record whether each reviewer is a model or a CLI tool. Runs with CLI reviewers report as not resumable, and `--resume` refuses them.
+  - Manifests record whether each reviewer is a model or a CLI tool.
   - The mode line marks CLI reviewers separately (`mixed … cli: agy`) instead of claiming read-only for the whole panel.
 
-- [ ] PNL-093 Resume runs that used CLI reviewers
+- [x] PNL-093 Resume runs that used CLI reviewers
   A review with Claude, agy, or Devin on the panel continues with `--resume`, each reviewer keeping its earlier conversation.
 
   Record each CLI reviewer's ACP session ID in the run manifest. On resume, start the agent again and load that session instead of creating a new one.
@@ -278,3 +278,9 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   DoD:
   - `--resume` and `resumeRunId` continue a run with CLI reviewers, each answering from its earlier conversation
   - a session the agent can no longer load fails the resume with the tool named
+
+  **Implemented:**
+  - The run manifest (version 6) stores each CLI reviewer's ACP session ID, and older runs read as expired.
+  - `--resume` and `resumeRunId` start each CLI agent again and load its saved session, so it answers follow-ups from its earlier conversation.
+  - A session the agent cannot load, or an agent without session loading, fails the resume with the reviewer named. No new session replaces it.
+  - The "not resumable" line and the refusal for CLI runs are gone.
