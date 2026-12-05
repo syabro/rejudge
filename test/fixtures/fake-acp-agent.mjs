@@ -5,7 +5,7 @@
 // exercised against a real child process without a model call.
 //
 // FAKE_ACP_MODE: ok (default) | permission | hang | exit | empty | noise | narration | string-id
-//                | mute | crash
+//                | mute | crash | steps
 // FAKE_ACP_RECORD: file that receives one JSON line per interesting event.
 import { appendFileSync } from "node:fs";
 
@@ -115,6 +115,33 @@ function handle(message) {
 
 function startTurn() {
   if (mode === "hang") return;
+
+  // A long turn made of short steps: five tool calls 150ms apart, then the answer.
+  if (mode === "steps") {
+    let step = 0;
+    const next = () => {
+      step += 1;
+      const toolCallId = `step-${step}`;
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId, title: `Step ${step}`, kind: "read", status: "pending" } },
+      });
+      write({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status: "completed" } },
+      });
+
+      if (step < 5) {
+        setTimeout(next, 150);
+        return;
+      }
+      finishTurn();
+    };
+    return next();
+  }
+
   if (mode === "exit") return process.exit(3);
 
   if (mode === "noise") {

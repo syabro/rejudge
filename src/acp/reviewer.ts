@@ -10,8 +10,12 @@ import { JsonRpcPeer, RpcClosedError, RpcTimeoutError } from "./protocol.ts";
 /** ACP protocol version this client speaks. */
 const PROTOCOL_VERSION = 1;
 
-/** Hard cap on one turn. Past this the agent is killed and the turn fails. */
-export const TURN_TIMEOUT_MS = 5 * 60 * 1000;
+/**
+ * How long the agent may stay silent inside one turn. Every `session/update` and every agent
+ * request restarts the clock, so the cap bounds one step (a tool call, a stretch of thinking),
+ * not the whole review: a large change legitimately takes many steps. A turn has no total cap.
+ */
+export const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Handshake deadline: long enough for a cold CLI, short enough to fail instead of hanging. */
 const HANDSHAKE_TIMEOUT_MS = 60 * 1000;
@@ -60,8 +64,8 @@ export interface AcpReviewerOptions {
   debugLog?: DebugLog;
   /** Override how the agent is started (tests, and a future custom adapter). */
   launch?: { command: string; args: string[] };
-  /** Cap on one turn. Defaults to {@link TURN_TIMEOUT_MS}. */
-  turnTimeoutMs?: number;
+  /** Cap on the agent's silence inside a turn. Defaults to {@link IDLE_TIMEOUT_MS}. */
+  idleTimeoutMs?: number;
   /** The run opted into full tools, so a standing permission grant is what it asked for. */
   fullTools?: boolean;
   /** Cancels a turn and the startup handshake, so an aborted run stops starting agents. */
@@ -248,6 +252,7 @@ export class AcpReviewer implements LiveReviewer {
     if (signal?.aborted || this.#aborted) return fail("cancelled before the turn", { aborted: true });
 
     const startedAt = Date.now();
+    const idleTimeoutMs = this.#options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
     let status: RunStatus = "error";
     let endError: string | undefined;
 
@@ -267,7 +272,7 @@ export class AcpReviewer implements LiveReviewer {
       const result = await this.#peer.request<{ stopReason?: unknown }>(
         "session/prompt",
         { sessionId: this.#sessionId, prompt: [{ type: "text", text }] },
-        this.#options.turnTimeoutMs ?? TURN_TIMEOUT_MS,
+        idleTimeoutMs,
       );
 
       const outcome = this.#turnOutcome(result.stopReason);
@@ -286,7 +291,7 @@ export class AcpReviewer implements LiveReviewer {
       const cancelled = this.#aborted || Boolean(signal?.aborted);
       const failure = cancelled
         ? { model: modelId, error: "cancelled", aborted: true }
-        : turnFailure(modelId, error, this.#stderr);
+        : turnFailure(modelId, error, this.#stderr, idleTimeoutMs);
 
       endError = failure.error;
       if (failure.retryable) {
@@ -363,6 +368,9 @@ export class AcpReviewer implements LiveReviewer {
   /** Map one `session/update` notification onto the progress row and the turn's answer text. */
   #onNotification(method: string, params: unknown): void {
     if (method !== "session/update") return;
+    // Any update is proof of work, so the silence clock starts over.
+    this.#peer.restartDeadlines();
+
     const update = (params as { update?: SessionUpdate } | undefined)?.update;
     if (!update) return;
 
@@ -489,6 +497,7 @@ export class AcpReviewer implements LiveReviewer {
     if (method !== "session/request_permission") {
       throw new Error(`unsupported client method ${method}`);
     }
+    this.#peer.restartDeadlines();
 
     const request = params as { options?: PermissionOption[] } | undefined;
     const options = request?.options ?? [];
@@ -669,8 +678,13 @@ function openFailure(options: AcpReviewerOptions, cause: unknown, stderr: Stderr
   return { model: options.modelId, error: reason, aborted: false, retryable: cause instanceof RpcTimeoutError };
 }
 
-/** A failed turn. A lost or stalled process is worth one fresh attempt. */
-function turnFailure(modelId: string, cause: unknown, stderr: StderrTail): AgentFailure {
-  const retryable = cause instanceof RpcTimeoutError || cause instanceof RpcClosedError;
+/** A failed turn. A lost or silent process is worth one fresh attempt. */
+function turnFailure(modelId: string, cause: unknown, stderr: StderrTail, idleTimeoutMs: number): AgentFailure {
+  if (cause instanceof RpcTimeoutError) {
+    const error = `no activity from the agent for ${Math.round(idleTimeoutMs / 1000)}s`;
+    return { model: modelId, error, aborted: false, retryable: true };
+  }
+
+  const retryable = cause instanceof RpcClosedError;
   return { model: modelId, error: describe(cause, stderr), aborted: false, retryable };
 }

@@ -36,6 +36,8 @@ interface PendingRequest {
   settle(value: unknown): void;
   fail(error: Error): void;
   timer: NodeJS.Timeout;
+  /** Start this request's deadline again from zero. */
+  arm(): NodeJS.Timeout;
 }
 
 export interface PeerHandlers {
@@ -75,20 +77,35 @@ export class JsonRpcPeer {
 
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(new RpcTimeoutError(method, timeoutMs));
-      }, timeoutMs);
-      timer.unref?.();
+      const arm = (): NodeJS.Timeout => {
+        const timer = setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new RpcTimeoutError(method, timeoutMs));
+        }, timeoutMs);
+        timer.unref?.();
+        return timer;
+      };
 
       this.#pending.set(id, {
         method,
         settle: resolve as (value: unknown) => void,
         fail: reject,
-        timer,
+        timer: arm(),
+        arm,
       });
       this.#send({ jsonrpc: "2.0", id, method, params });
     });
+  }
+
+  /**
+   * Start the deadline of every in-flight request again. The caller uses it when the agent shows
+   * progress, so a deadline bounds one step of work instead of the whole request.
+   */
+  restartDeadlines(): void {
+    for (const pending of this.#pending.values()) {
+      clearTimeout(pending.timer);
+      pending.timer = pending.arm();
+    }
   }
 
   /** Send a notification without waiting. A dead agent drops it. */

@@ -156,13 +156,23 @@ test("a cancel reaches the agent as session/cancel and reports as cancelled", as
 });
 
 test("a stalled turn fails as retryable and takes the agent down", async () => {
-  await withReviewer("hang", { turnTimeoutMs: 300 }, async (reviewer) => {
+  await withReviewer("hang", { idleTimeoutMs: 300 }, async (reviewer) => {
     const turn = await reviewer.prompt("anything");
     expect(turn.isErr()).toBe(true);
     if (turn.isErr()) {
       expect(turn.error.retryable).toBe(true);
-      expect(turn.error.error).toMatch(/timed out/i);
+      expect(turn.error.error).toMatch(/no activity from the agent/i);
     }
+  });
+});
+
+// The cap is on silence, not on the turn: five steps 150ms apart outlast a 300ms cap in total
+// (about 600ms) and the turn still finishes.
+test("a turn longer than the cap succeeds while the agent keeps working", async () => {
+  await withReviewer("steps", { idleTimeoutMs: 300 }, async (reviewer) => {
+    const turn = await reviewer.prompt("anything");
+    expect(turn.isOk(), turn.isErr() ? turn.error.error : "").toBe(true);
+    if (turn.isOk()) expect(turn.value).toBe("answer from the fake agent");
   });
 });
 
