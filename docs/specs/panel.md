@@ -269,3 +269,12 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   - Missing executables fail the run before the panel starts, naming the tool and install command. Lost or stalled turns retry once.
   - Manifests record whether each reviewer is a model or a CLI tool. Runs with CLI reviewers report as not resumable, and `--resume` refuses them.
   - The mode line marks CLI reviewers separately (`mixed … cli: agy`) instead of claiming read-only for the whole panel.
+
+- [ ] PNL-093 Resume runs that used CLI reviewers
+  A review with Claude, agy, or Devin on the panel continues with `--resume`, each reviewer keeping its earlier conversation.
+
+  Record each CLI reviewer's ACP session ID in the run manifest. On resume, start the agent again and load that session instead of creating a new one.
+
+  DoD:
+  - `--resume` and `resumeRunId` continue a run with CLI reviewers, each answering from its earlier conversation
+  - a session the agent can no longer load fails the resume with the tool named
