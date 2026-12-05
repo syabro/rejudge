@@ -230,27 +230,17 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   - the reviewer prompt lists exactly the tools that run granted, from the same source as the session's tool set
   - the prompt states that the run is read-only
 
-- [ ] PNL-092 Run claude, agy, and devin as panel reviewers through their own CLIs
-  Paid Claude, Gemini, and Devin subscriptions join the panel without API credentials.
+- [ ] PNL-092 Run Claude, agy, and Devin as panel reviewers over ACP
+  Existing subscriptions can participate in reviews alongside Pi models in both the Rejudge CLI and the Pi extension.
 
-  Reviewers today are Pi SDK sessions on `provider/model@level`, limited to models with API keys, leaving installed paid CLIs unused.
-
-  A reviewer entry can name a built-in CLI adapter (`cli/<tool>@<level>`, e.g. `cli/claude@medium`) instead of a provider model. The CLI picks its own model and `@level` picks its effort. Each adapter is written per tool because prompt delivery, permissions, and session resume differ. claude, agy, and devin ship here; other CLIs get their own tasks.
-
-  A CLI reviewer keeps its own tools with bash, so read-only is not enforced and the panel says so. `ask_panel` reaches CLI reviewers through their own resume. A dead reviewer fails the run.
+  Use one Agent Client Protocol (ACP) client for prompts, progress, results, and follow-up questions. Connect to agy and Devin through their native ACP servers and to Claude through its existing ACP adapter. Do not parse individual CLI output formats.
 
   User decisions:
-  - `cli/<tool>@<level>` config form, model chosen by the CLI
-  - built-in adapters, not a configurable command template
-  - CLI reviewers keep their own tools, no read-only subset
-  - judge stays a Pi model (a CLI judge needs a way to reach `ask_panel` and comes later)
-  - adapters check the tool exists before the panel starts
-  - works in both the CLI and the Pi extension
+  - Keep the reviewer configuration form `cli/<tool>@<level>`. The agent chooses its model and the level sets its effort.
+  - ACP reviewers keep their own tools, including shell access. Identify them separately from read-only reviewers.
+  - Check required executables before starting the panel. Allow five minutes per attempt and retry once on timeout or a 5xx error. A final failure fails the run.
 
   DoD:
-  - a mixed panel of models and `cli/*` reviewers runs in the CLI and in Pi
-  - `ask_panel` reaches a CLI reviewer in its resumed session
-  - `cli/*` in `judge` fails with a clear error
-  - a missing tool fails the run before any reviewer starts
-  - a hung reviewer turn is killed and reported as a failure
-  - CLI reviewer steps appear in the progress output
+  - Claude, agy, and Devin can each participate in a mixed panel in the CLI and in Pi.
+  - Tool activity appears in the progress output. Follow-up questions reach the selected reviewer's existing ACP session.
+  - A missing executable is reported before any reviewer starts.
