@@ -34,10 +34,12 @@ export interface ModelSpecModel {
 /** An installed CLI agent, run over the Agent Client Protocol with its own tools and login. */
 export interface ModelSpecCli {
   kind: "cli";
-  /** The `cli/<tool>` id (no `@level` suffix), as written and displayed. */
+  /** The `cli/<tool>` or `cli/<tool>/<model>` id (no `@level` suffix), as written and displayed. */
   id: string;
   /** Which built-in adapter starts this agent. */
   tool: AcpTool;
+  /** The agent's own model id to select. Absent means the agent keeps its default model. */
+  model?: string;
   /** Reasoning level to request from the agent, when it advertises that knob. */
   level: ThinkingLevel;
 }
@@ -215,13 +217,22 @@ function parseModelSpec(raw: string, field: string): ModelSpec {
   }
 
   if (id.startsWith(CLI_PREFIX)) {
-    const tool = id.slice(CLI_PREFIX.length);
+    // `cli/<tool>` or `cli/<tool>/<model>`; the model id is the agent's own and may contain "/".
+    const rest = id.slice(CLI_PREFIX.length);
+    const slash = rest.indexOf("/");
+    const tool = slash < 0 ? rest : rest.slice(0, slash);
     if (!isAcpTool(tool)) {
       throw new Error(
         `config ${field} "${raw}" names an unknown CLI tool "${tool}" — supported: ${ACP_TOOLS.join(", ")}`,
       );
     }
-    return { kind: "cli", id, tool, level: level as ThinkingLevel };
+    if (slash < 0) return { kind: "cli", id, tool, level: level as ThinkingLevel };
+
+    const model = rest.slice(slash + 1);
+    if (model === "") {
+      throw new Error(`config ${field} "${raw}" has an empty model after "cli/${tool}/" (expected "cli/${tool}/<model>@level")`);
+    }
+    return { kind: "cli", id, tool, model, level: level as ThinkingLevel };
   }
 
   // Mirror resolveModel's shape check so a malformed id (missing/edge "/") fails at config-load.

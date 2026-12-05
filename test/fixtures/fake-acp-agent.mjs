@@ -75,6 +75,13 @@ function handle(message) {
         sessionId,
         configOptions: [
           {
+            id: "model",
+            category: "model",
+            type: "select",
+            currentValue: "small",
+            options: [{ value: "small" }, { value: "big" }],
+          },
+          {
             id: "effort",
             category: "thought_level",
             type: "select",

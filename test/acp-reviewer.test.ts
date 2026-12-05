@@ -104,6 +104,30 @@ test("the configured level is sent to the agent's effort knob", async () => {
   expect(config?.params).toMatchObject({ sessionId: "fake-session", configId: "effort", value: "xhigh" });
 });
 
+test("the configured model is selected before the effort level", async () => {
+  const record = await withReviewer("ok", { model: "big", level: "high" }, async (reviewer) => {
+    await reviewer.prompt("anything");
+  });
+
+  const configs = recordedEvents(record).filter((entry) => entry.event === "config");
+  expect(configs.map((entry) => entry.params)).toMatchObject([
+    { configId: "model", value: "big" },
+    { configId: "effort", value: "high" },
+  ]);
+});
+
+test("a model the agent does not offer fails the start and lists what it offers", async () => {
+  process.env.FAKE_ACP_MODE = "ok";
+
+  const opened = await AcpReviewer.open(reviewerOptions({ model: "huge" }));
+
+  expect(opened.isErr()).toBe(true);
+  if (opened.isErr()) {
+    expect(opened.error.error).toMatch(/does not offer model "huge".*small, big/);
+    expect(opened.error.retryable).toBe(false);
+  }
+});
+
 test("an empty answer is a failure, not a silent success", async () => {
   await withReviewer("empty", {}, async (reviewer) => {
     const turn = await reviewer.prompt("anything");

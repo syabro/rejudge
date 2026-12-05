@@ -31,6 +31,9 @@ const STDERR_TAIL_CHARS = 2000;
 /** The config-option category each agent uses for reasoning effort, whatever it calls it. */
 const THOUGHT_LEVEL_CATEGORY = "thought_level";
 
+/** The config-option category of the agent's model selector. */
+const MODEL_CATEGORY = "model";
+
 /**
  * Live child processes, killed synchronously when this process exits. The CLI ends with
  * `process.exit()`, which would otherwise leave each agent's process group running headless.
@@ -47,8 +50,10 @@ export interface AcpReviewerOptions {
   /** Working directory the agent's own tools operate in. */
   cwd: string;
   roleKey: RoleKey;
-  /** Display/log id, e.g. `cli/claude`. */
+  /** Display/log id, e.g. `cli/claude` or `cli/claude/opus`. */
   modelId: string;
+  /** The agent's own model id to select. Absent keeps the agent's default. */
+  model?: string;
   /** Reasoning level to request from the agent, when it advertises one. */
   level: ThinkingLevel;
   activitySink?: ActivitySink;
@@ -207,7 +212,9 @@ export class AcpReviewer implements LiveReviewer {
       }
 
       options.signal?.throwIfAborted();
-      applyEffort(peer, session.sessionId, session.configOptions, options);
+      // Model first: an agent may offer different effort levels per model.
+      const configOptions = await applyModel(peer, session.sessionId, session.configOptions, options);
+      applyEffort(peer, session.sessionId, configOptions, options);
 
       reviewer = new AcpReviewer(child, peer, session.sessionId, options, stderr);
       return ok(reviewer);
@@ -558,6 +565,37 @@ function childEnv(): NodeJS.ProcessEnv {
   delete env.CLAUDE_CODE_ENTRYPOINT;
   delete env.CLAUDE_CODE_SSE_PORT;
   return env;
+}
+
+/**
+ * Select the configured model and return the agent's config options after the switch. Unlike the
+ * effort level this is strict: a review on a model nobody asked for must fail, not pass quietly.
+ */
+async function applyModel(
+  peer: JsonRpcPeer,
+  sessionId: string,
+  configOptions: ConfigOption[] | undefined,
+  options: AcpReviewerOptions,
+): Promise<ConfigOption[] | undefined> {
+  if (options.model === undefined) return configOptions;
+
+  const knob = (configOptions ?? []).find((option) => option.category === MODEL_CATEGORY);
+  const offered = (knob?.options ?? []).map((option) => String(option.value));
+  if (typeof knob?.id !== "string" || !offered.includes(options.model)) {
+    throw new Error(`${options.tool} does not offer model "${options.model}" — available: ${offered.join(", ") || "none"}`);
+  }
+
+  const requested = { sessionId, configId: knob.id, value: options.model };
+  const updated = await peer.request<{ configOptions?: ConfigOption[] }>(
+    "session/set_config_option",
+    requested,
+    HANDSHAKE_TIMEOUT_MS,
+  );
+
+  // The response lists every option again; an agent that omits it keeps the earlier list.
+  return Array.isArray(updated?.configOptions) && updated.configOptions.length > 0
+    ? updated.configOptions
+    : configOptions;
 }
 
 /** Ask for the configured reasoning level when the agent advertises that knob. */

@@ -239,6 +239,21 @@ test("cli reviewers parse into a CLI spec with the level kept", () => {
   ]);
 });
 
+test("a cli reviewer can name the agent's model after the tool", () => {
+  const cwd = projectWith(
+    JSON.stringify({ reviewers: ["cli/agy/gemini-4-carbon@high", "cli/devin@high"], judge: "d/4@medium" }),
+  );
+  expect(loadRejudgeConfig(cwd).reviewers).toEqual([
+    { kind: "cli", id: "cli/agy/gemini-4-carbon", tool: "agy", model: "gemini-4-carbon", level: "high" },
+    { kind: "cli", id: "cli/devin", tool: "devin", level: "high" },
+  ]);
+});
+
+test("an empty cli model segment is rejected at config load", () => {
+  const cwd = projectWith(JSON.stringify({ reviewers: ["cli/agy/@high", "b/2@high"], judge: "d/4@medium" }));
+  expect(() => loadRejudgeConfig(cwd)).toThrow(/empty model after "cli\/agy\/"/);
+});
+
 test("an unknown CLI tool is rejected at config load", () => {
   const cwd = projectWith(
     JSON.stringify({ reviewers: ["cli/not-a-tool@high", "b/2@high"], judge: "d/4@medium" }),

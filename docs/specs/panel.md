@@ -15,6 +15,7 @@ A reviewer entry may name an installed CLI agent instead of a provider model: `c
 
 - One Agent Client Protocol client talks to all three tools. `agy acp` and `devin acp` are the tools' own servers; Claude needs the `claude-agent-acp` adapter on PATH. Nothing parses a CLI's output format.
 - The panel receives the agent's answer text after its last tool call and its tool steps as normal progress rows.
+- `cli/<tool>/<model>@level` selects one of the agent's own models through its model setting, before the level. A model the agent does not offer fails that reviewer's start with the list of offered models.
 - The `@level` suffix is sent to the agent's thinking-level setting when offered, and ignored otherwise.
 - The judge stays a Pi model because `ask_panel` exists only inside an in-process session. A `cli/*` judge is rejected at config load with that reason.
 - Missing executables are checked once before the panel. A missing agent fails the run before any reviewer starts, naming the tool and install command.

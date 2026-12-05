@@ -601,6 +601,7 @@ async function runAcpAgent(
 
     const opened = await AcpReviewer.open({
       tool: spec.tool,
+      model: spec.model,
       cwd: options.cwd ?? process.cwd(),
       roleKey,
       modelId: spec.id,

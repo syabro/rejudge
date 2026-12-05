@@ -138,7 +138,7 @@ export function listRunHistory(cwd: string, conversationId?: string): RunHistory
 export function cliToolsOfManifest(reviewers: readonly RunSessionRef[]): string[] {
   return reviewers
     .filter((reviewer) => reviewer.kind === "cli")
-    .map((reviewer) => reviewer.modelId.slice(CLI_PREFIX.length));
+    .map((reviewer) => reviewer.modelId.slice(CLI_PREFIX.length).split("/")[0]);
 }
 
 /** Root for all persisted runs, e.g. `/tmp/rejudge/runs`. */
