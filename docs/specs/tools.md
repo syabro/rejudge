@@ -6,7 +6,9 @@ The external `rejudge` tool contract is in `extension.md`. This section covers r
 
 Reviewers run read-only by default with `read`/`grep`/`find`/`ls`; they cannot edit files or execute shell commands. The CLI's explicit `--unsafe` / `--full` option adds `edit`/`write`/`bash` for reviewers. The Pi `rejudge` tool never enables that option. The judge always has only `ask_panel`. Unrelated host extensions are not inherited.
 
-For code review, every inner agent also gets a custom read-only `git_diff` tool. It returns the working-tree diff so a reviewing agent sees the actual change instead of depending on the diff being pasted into the prompt. Parameters: `mode` (`stat` default = the change map + untracked list / `full` = the whole diff / `file` = one path), `ref` (default `HEAD`; a branch name or commit hash to review committed work), and `path` (only for `mode=file`). It only reads git state — never modifies the repo. An oversized diff hard-stops with guidance (narrow with `mode=file`, or `read` a huge single file) rather than flooding the context; there is no truncation.
+These limits cover Pi reviewers. A CLI reviewer (`cli/claude`, `cli/agy`, `cli/devin`) receives no tools from Rejudge, including `git_diff` and `web_search`. It uses its own, which include editing and shell, and Rejudge approves its permission requests. See `panel.md`.
+
+For code review, every Pi reviewer also gets a custom read-only `git_diff` tool. It returns the working-tree diff so a reviewing agent sees the actual change instead of depending on the diff being pasted into the prompt. Parameters: `mode` (`stat` default = the change map + untracked list / `full` = the whole diff / `file` = one path), `ref` (default `HEAD`; a branch name or commit hash to review committed work), and `path` (only for `mode=file`). It only reads git state — never modifies the repo. An oversized diff hard-stops with guidance (narrow with `mode=file`, or `read` a huge single file) rather than flooding the context; there is no truncation.
 
 # Tasks
 

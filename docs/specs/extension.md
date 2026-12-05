@@ -19,13 +19,13 @@ Before creating a new review, agents call with `history: true`. A known run ID f
 
 History returns JSON with up to five saved runs, ordered by last successful request, with total counts and bounded question previews. Missing conversation ID and no conversation matches produce distinct explanations and a fallback to this directory's recent runs. Lookup never automatically resumes a run. See [judge.md](judge.md) for the complete history result and retention rules.
 
-For reviews, a missing or invalid config is a tool error; history remains available. Pressing Esc returns the model-visible result `Rejudge cancelled by user.`; it is not reported as a broken review. A panel or judge failure still returns a non-fabricated result naming the stage, model, and reason. Reviewers are read-only by default; the judge has only `ask_panel`. See `tools.md`.
+For reviews, a missing or invalid config is a tool error; history remains available. Pressing Esc returns the model-visible result `Rejudge cancelled by user.`; it is not reported as a broken review. A panel or judge failure still returns a non-fabricated result naming the stage, model, and reason. Reviewers are read-only by default; the judge has only `ask_panel`. A CLI reviewer from the config keeps its own tools instead. A run that used one cannot be resumed, and `resumeRunId` for it returns a resume failure with that reason. See `tools.md`.
 
 ## Trust boundary
 
 `question` and `outputInstructions` are composed verbatim into the prompt every reviewer receives, with no instruction/data delimiter between caller intent and content. A trusted caller or untrusted text inside those inputs can steer reviewers. The judge prompt treats reviewer analyses as data, but that does not protect reviewers from the original inputs. A resumed follow-up goes directly to the restored judge session as raw text and carries the same exposure.
 
-This is accepted for the current trusted use case. Reviewers are read-only by default and the judge only has `ask_panel`; write/run access exists only behind the CLI's `--unsafe`/`--full`, never through the `rejudge` Pi tool. Read-only is not zero-risk: an injected instruction can still surface file or diff contents. Untrusted use requires a real instruction/data delimiter and input sanitization.
+This is accepted for the current trusted use case. Reviewers are read-only by default and the judge only has `ask_panel`; for Pi reviewers write/run access exists only behind the CLI's `--unsafe`/`--full`, never through the `rejudge` Pi tool. A CLI reviewer (`cli/claude`, `cli/agy`, `cli/devin`) is the exception: it runs with its own tools, settings, and MCP servers, so it can edit files and run commands in a Pi tool call too. The config author accepts that by listing it, and the mode line marks the run `mixed`. Read-only is not zero-risk: an injected instruction can still surface file or diff contents. Untrusted use requires a real instruction/data delimiter and input sanitization.
 
 ## Verification
 

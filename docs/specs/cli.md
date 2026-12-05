@@ -2,7 +2,7 @@
 
 ## Rejudge CLI
 
-The public `rejudge` command and the Pi `rejudge` tool run the same review engine: separate reviewers investigate the request, the judge returns one answer, and the result includes a resumable run ID.
+The public `rejudge` command and the Pi `rejudge` tool run the same review engine: separate reviewers investigate the request, the judge returns one answer, and the result includes a run ID. The run can be resumed unless its panel used a CLI reviewer.
 
 Install the prebuilt public command with Node 22.19.0 or newer:
 
@@ -28,6 +28,8 @@ Without `-f`, a positional question can be combined with piped stdin: Rejudge pu
 The review answer goes to stdout. In a terminal it is rendered as width-aware Markdown; in a pipe or redirect it remains the original raw Markdown. Configuration, progress, diagnostics, and the run ID go to stderr. Exit status is `0` on success and non-zero on failure, with a readable reason.
 
 Reviews are read-only by default. Reviewers get `read`/`grep`/`find`/`ls` plus read-only review tools; the judge gets only `ask_panel`. `--unsafe` and `--full` opt reviewers into editing and shell access.
+
+A CLI reviewer (`cli/claude`, `cli/agy`, `cli/devin`) is outside that limit. It keeps its own tools, including editing and shell, with or without `--unsafe`. Such a run announces itself as `mixed` and names the CLI reviewers. Its final line reports the run ID as not resumable, and `--resume` refuses that ID with the reason.
 
 Config resolves from the nearest `.rejudge/config.json` from `<cwd>` up through its parent folders, then `~/.config/rejudge/config.json` (XDG-aware). See `config.md`. Provider credentials stay in environment variables such as `OPENCODE_API_KEY` or Pi's stored authentication; the CLI does not store them.
 
@@ -55,7 +57,7 @@ review the runner change
 Total 41s
 ```
 
-The second line shows whether the run is fresh or resumed and lists the tools granted to reviewers. `web_search` appears only when the host provides it. Read-only runs emphasize `read-only`; `--unsafe` runs show a red `⚠ UNSAFE` warning and highlight `edit`, `write`, and `bash` in red.
+The second line shows whether the run is fresh or resumed and lists the tools granted to reviewers. `web_search` appears only when the host provides it. Read-only runs emphasize `read-only`; `--unsafe` runs show a red `⚠ UNSAFE` warning and highlight `edit`, `write`, and `bash` in red. A panel with CLI reviewers shows a red `mixed` instead of `read-only` and ends the line with `cli: <tools>`, because the listed tools describe only the Pi reviewers.
 
 The terminal starts directly with the block. Anywhere else — a pipe, a redirect, CI, an agent's shell — the full preamble and plain append log remain: one line per finished step, per model, per stage, then the total.
 

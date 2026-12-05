@@ -18,6 +18,8 @@ Rejudge reads project configuration from the nearest `.rejudge/config.json`, che
 
 Use at least two `reviewers` and one `judge`. Every model is a full `provider/model@level` string. Valid levels are `minimal`, `low`, `medium`, `high`, and `xhigh`; the suffix is required and may differ per model. Missing files, malformed JSON, fewer than two reviewers, a missing judge, invalid model IDs or levels, legacy `panel` / `synth` keys, and the removed `thinking` block all fail clearly.
 
+A reviewer may instead be an installed CLI agent, written `cli/claude@level`, `cli/agy@level`, or `cli/devin@level`. The agent picks its own model. The level is sent only when the agent offers a thinking-level setting with that exact value, and is ignored otherwise. An unknown tool name fails at load. The judge must be a model, so a `cli/*` judge fails at load. See `panel.md`.
+
 `debugLog` is optional, defaults to `false`, and must be a boolean. When enabled, each review writes JSONL activity to `.rejudge/logs/<timestamp>.jsonl` next to the project config (in `<cwd>` when the global config is used); see `panel.md`.
 
 # Tasks
