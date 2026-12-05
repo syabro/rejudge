@@ -229,3 +229,28 @@ Each record carries `t` (epoch ms), `model`, `kind`, and `chars`/`lines` — the
   DoD:
   - the reviewer prompt lists exactly the tools that run granted, from the same source as the session's tool set
   - the prompt states that the run is read-only
+
+- [ ] PNL-092 Run claude, agy, and devin as panel reviewers through their own CLIs
+  Paid Claude, Gemini, and Devin subscriptions join the panel without API credentials.
+
+  Reviewers today are Pi SDK sessions on `provider/model@level`, limited to models with API keys, leaving installed paid CLIs unused.
+
+  A reviewer entry can name a built-in CLI adapter (`cli/<tool>@<level>`, e.g. `cli/claude@medium`) instead of a provider model. The CLI picks its own model and `@level` picks its effort. Each adapter is written per tool because prompt delivery, permissions, and session resume differ. claude, agy, and devin ship here; other CLIs get their own tasks.
+
+  A CLI reviewer keeps its own tools with bash, so read-only is not enforced and the panel says so. `ask_panel` reaches CLI reviewers through their own resume. A dead reviewer fails the run.
+
+  User decisions:
+  - `cli/<tool>@<level>` config form, model chosen by the CLI
+  - built-in adapters, not a configurable command template
+  - CLI reviewers keep their own tools, no read-only subset
+  - judge stays a Pi model (a CLI judge needs a way to reach `ask_panel` and comes later)
+  - adapters check the tool exists before the panel starts
+  - works in both the CLI and the Pi extension
+
+  DoD:
+  - a mixed panel of models and `cli/*` reviewers runs in the CLI and in Pi
+  - `ask_panel` reaches a CLI reviewer in its resumed session
+  - `cli/*` in `judge` fails with a clear error
+  - a missing tool fails the run before any reviewer starts
+  - a hung reviewer turn is killed and reported as a failure
+  - CLI reviewer steps appear in the progress output
