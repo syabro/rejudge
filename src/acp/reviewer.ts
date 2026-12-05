@@ -13,9 +13,16 @@ const PROTOCOL_VERSION = 1;
 /**
  * How long the agent may stay silent inside one turn. Every `session/update` and every agent
  * request restarts the clock, so the cap bounds one step (a tool call, a stretch of thinking),
- * not the whole review: a large change legitimately takes many steps. A turn has no total cap.
+ * not the whole review: a large change legitimately takes many steps.
  */
 export const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
+ * Hard ceiling on one turn, however busy the agent is. Rejudge also runs unattended from other
+ * agents and scripts, where nobody cancels an agent stuck in a tool loop that keeps the silence
+ * clock alive.
+ */
+export const TURN_LIMIT_MS = 20 * 60 * 1000;
 
 /** Handshake deadline: long enough for a cold CLI, short enough to fail instead of hanging. */
 const HANDSHAKE_TIMEOUT_MS = 60 * 1000;
@@ -66,6 +73,8 @@ export interface AcpReviewerOptions {
   launch?: { command: string; args: string[] };
   /** Cap on the agent's silence inside a turn. Defaults to {@link IDLE_TIMEOUT_MS}. */
   idleTimeoutMs?: number;
+  /** Ceiling on one whole turn. Defaults to {@link TURN_LIMIT_MS}. */
+  turnLimitMs?: number;
   /** The run opted into full tools, so a standing permission grant is what it asked for. */
   fullTools?: boolean;
   /** Cancels a turn and the startup handshake, so an aborted run stops starting agents. */
@@ -260,7 +269,17 @@ export class AcpReviewer implements LiveReviewer {
 
     const startedAt = Date.now();
     const idleTimeoutMs = this.#options.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
+    const turnLimitMs = this.#options.turnLimitMs ?? TURN_LIMIT_MS;
     let status: RunStatus = "error";
+    let overLimit = false;
+
+    // Killing the agent closes the peer, which rejects the pending prompt below.
+    const limitTimer = setTimeout(() => {
+      overLimit = true;
+      killGroup(this.#child, "SIGKILL");
+    }, turnLimitMs);
+    limitTimer.unref?.();
+
     let endError: string | undefined;
 
     const onAbort = (): void => {
@@ -296,9 +315,16 @@ export class AcpReviewer implements LiveReviewer {
     } catch (error) {
       // A cancel the agent ignored ends as a killed process; that is the user's abort, not a fault.
       const cancelled = this.#aborted || Boolean(signal?.aborted);
-      const failure = cancelled
-        ? { model: modelId, error: "cancelled", aborted: true }
-        : turnFailure(modelId, error, this.#stderr, idleTimeoutMs);
+      let failure: AgentFailure;
+      if (cancelled) {
+        failure = { model: modelId, error: "cancelled", aborted: true };
+      } else if (overLimit) {
+        // Not retried: an agent that worked through the whole limit would spend it again.
+        const minutes = Math.round(turnLimitMs / 60_000);
+        failure = { model: modelId, error: `turn ran past the ${minutes}m limit`, aborted: false, retryable: false };
+      } else {
+        failure = turnFailure(modelId, error, this.#stderr, idleTimeoutMs);
+      }
 
       endError = failure.error;
       if (failure.retryable) {
@@ -306,6 +332,7 @@ export class AcpReviewer implements LiveReviewer {
       }
       return err(failure);
     } finally {
+      clearTimeout(limitTimer);
       signal?.removeEventListener("abort", onAbort);
       this.#clearCancelTimer();
       this.#endStream();

@@ -179,6 +179,20 @@ test("a stalled turn fails as retryable and takes the agent down", async () => {
 
 // The cap is on silence, not on the turn: five steps 150ms apart outlast a 300ms cap in total
 // (about 600ms) and the turn still finishes.
+// The ceiling stops a busy agent too: the same five steps keep the silence clock alive, and the
+// turn limit ends them anyway. It is not retried.
+test("a busy turn is stopped at the turn limit and is not retried", async () => {
+  await withReviewer("steps", { idleTimeoutMs: 10_000, turnLimitMs: 300 }, async (reviewer) => {
+    const turn = await reviewer.prompt("anything");
+    expect(turn.isErr()).toBe(true);
+    if (turn.isErr()) {
+      expect(turn.error.error).toMatch(/turn ran past the 0m limit/);
+      expect(turn.error.retryable).toBe(false);
+      expect(turn.error.aborted).toBe(false);
+    }
+  });
+});
+
 test("a turn longer than the cap succeeds while the agent keeps working", async () => {
   await withReviewer("steps", { idleTimeoutMs: 300 }, async (reviewer) => {
     const turn = await reviewer.prompt("anything");
