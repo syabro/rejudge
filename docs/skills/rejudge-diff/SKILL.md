@@ -37,8 +37,9 @@ The review prompt below is the same whichever way you launch. Pick the path:
 
     cat > /tmp/rejudge-diff-<id>.txt <<'EOF'
     Review my change against <REF> — only the change, not the rest of the codebase.
-    Use git_diff to get the change. You may read files for context, but review ONLY the
-    diff (the changed lines), not the current file snapshot.
+    Use git_diff to get the change, excluding the log paths docs/.tasks-logs and .local
+    (pathspec ':(exclude)docs/.tasks-logs' ':(exclude).local'). You may read files for
+    context, but review ONLY the diff (the changed lines), not the current file snapshot.
 
     The task I solved: <PROBLEM>. How I solved it: <APPROACH>.
     Decisions taken — each marked AGENT or USER. Context for why the code looks this way,

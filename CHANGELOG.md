@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 — 2026-12-18
+
+### Added
+
+- Use Claude Code, agy, or Devin as reviewers. Select a model and effort level with `cli/<tool>/<model>@level`.
+- Resume reviews that used CLI reviewers. Saved reviewer sessions reopen in parallel.
+
+### Changed
+
+- The standalone CLI now bundles Pi SDK 1.10.0.
+- `/rejudge-diff` excludes `docs/.tasks-logs` and `.local` from the diff.
+
+### Fixed
+
+- Rejudge now finds models from providers registered by Pi extensions.
+
 ## 0.5.3 — 2026-11-04
 
 ### Changed
